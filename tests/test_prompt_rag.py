@@ -486,14 +486,14 @@ class PromptRagUiContractTests(unittest.TestCase):
             len(clear_return.value.elts),
         )
 
-        module_functions = {
-            node.name for node in source.body if isinstance(node, ast.FunctionDef)
-        }
-        self.assertIn("_cache_send_to_prompt_studio", module_functions)
-        self.assertIn("_cache_process_with_prompt_studio", module_functions)
-        self.assertEqual(click_inputs["cache_send_prompt_studio_btn"], 2)
-        self.assertEqual(click_inputs["cache_process_prompt_studio_btn"], 2)
-        self.assertEqual(click_outputs["cache_process_prompt_studio_btn"], 2)
+        self.assertEqual(
+            click_inputs["cache_natural_language_detect_btn"],
+            len(methods["_detect_natural_language_models"].args.args),
+        )
+        self.assertEqual(click_outputs["cache_natural_language_detect_btn"], 2)
+        for removed in ("cache_send_prompt_studio_btn", "cache_process_prompt_studio_btn"):
+            self.assertNotIn(removed, click_inputs)
+
 
 
 if __name__ == "__main__":

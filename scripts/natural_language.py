@@ -54,7 +54,8 @@ ENDPOINT_POLICY_CHOICES = [
     ENDPOINT_POLICY_PUBLIC_ONLY,
 ]
 PRESET_KREA2 = "Krea 2｜紧凑自然语言（推荐）"
-PRESET_CHOICES = [PRESET_KREA2]
+PRESET_ANIMA = "Anima 标签"
+PRESET_CHOICES = [PRESET_KREA2, PRESET_ANIMA]
 CONVERTER_VERSION = NATURAL_PROMPT_CONVERTER_VERSION
 KREA2_SYSTEM_PROMPT = (
     "Rewrite the complete booru tag set as one tight English prompt for Krea 2. "
@@ -70,7 +71,27 @@ KREA2_SYSTEM_PROMPT = (
     "style or artist tags conflict, keep only the first explicit anchor. Return only the "
     "finished prompt with no heading, Markdown, negative prompt, or explanation."
 )
+ANIMA_SYSTEM_PROMPT = (
+    "Rewrite the complete booru tag set as one compact English prompt for the Anima "
+    "diffusion model family. Return one comma-separated, Danbooru-first prompt. Order "
+    "the content as subject count and identity; distinctive hair, eyes, body and other "
+    "character traits; clothing and accessories; action, pose and expression; setting "
+    "and important objects; framing and camera; materials, depth and lighting. Preserve "
+    "every explicit character fact, count, relationship and composition cue. Convert "
+    "underscores to spaces only when that keeps the tag readable, and keep canonical "
+    "Danbooru semantics where possible. Use a small number of intentional weights only "
+    "when the source explicitly requests emphasis. Preserve native Base or Turbo quality "
+    "and score anchors only when the source explicitly targets them; omit score tags for "
+    "Anima-Aesthetic unless the source supplies them. Do not invent details, named "
+    "characters, artists, studios, work titles, styles, mediums, rendering terms, or "
+    "generic quality boilerplate. Return only the finished prompt with no heading, "
+    "Markdown, negative prompt, explanation, or alternative."
+)
 DEFAULT_SYSTEM_PROMPT = KREA2_SYSTEM_PROMPT
+SYSTEM_PROMPTS = {
+    PRESET_KREA2: KREA2_SYSTEM_PROMPT,
+    PRESET_ANIMA: ANIMA_SYSTEM_PROMPT,
+}
 
 
 class NaturalLanguageConversionError(RuntimeError):
@@ -92,6 +113,72 @@ class NaturalLanguageConfig:
     system_prompt: str = ""
     endpoint_policy: str = ENDPOINT_POLICY_UNRESTRICTED
     few_shot_max_chars: int = DEFAULT_FEW_SHOT_CHARS
+    proxy_mode: str = "system"
+    proxy_url: str = ""
+
+
+def _transport_proxies(config, url):
+    mode = str(config.proxy_mode or "system").strip().lower()
+    if mode not in {"system", "direct", "custom"}:
+        raise NaturalLanguageConversionError("代理模式必须为 system、direct 或 custom")
+    if mode == "direct":
+        return {}
+    if mode == "custom":
+        proxy = str(config.proxy_url or "").strip()
+        try:
+            parsed = urlparse(proxy)
+            valid = (
+                parsed.scheme in {"http", "https", "socks5", "socks5h"}
+                and parsed.hostname and not parsed.query and not parsed.fragment
+                and parsed.path in {"", "/"}
+                and (parsed.port is None or 1 <= parsed.port <= 65535)
+                and not any(character.isspace() or ord(character) < 32 for character in proxy)
+                and "\\" not in proxy
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise NaturalLanguageConversionError("请填写有效的 HTTP、HTTPS 或 SOCKS5 代理 URL")
+        return {"http": proxy, "https": proxy}
+    hostname = urlparse(url).hostname or ""
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        return {}
+    try:
+        address = ipaddress.ip_address(hostname)
+        if address.is_loopback or address.is_private or address.is_link_local:
+            return {}
+    except ValueError:
+        pass
+    return requests.utils.get_environ_proxies(url)
+
+
+def _safe_transport_error(error, config):
+    text = str(error)
+    for secret in (config.api_key, config.proxy_url):
+        if secret:
+            text = text.replace(str(secret), "[REDACTED]")
+    text = re.sub(r"(https?|socks5h?)://[^\s/@]+:[^\s/@]+@", r"\1://[REDACTED]@", text)
+    return redact_sensitive(text)
+
+
+def _models_url(base_url, backend):
+    if backend == BACKEND_OLLAMA:
+        for suffix in ("/api/chat", "/api/generate", "/api/tags", "/api"):
+            if base_url.endswith(suffix):
+                base_url = base_url[:-len(suffix)]
+                break
+        return base_url + "/api/tags"
+    for suffix in ("/chat/completions", "/responses", "/models"):
+        if base_url.endswith(suffix):
+            base_url = base_url[:-len(suffix)]
+            break
+    return base_url + "/models"
+
+
+def discover_models(config):
+    """List provider model IDs using the same transport policy as conversion."""
+    with CachedTagNaturalLanguageConverter() as converter:
+        return converter.discover_models(config)
 
 
 def split_cached_tags(tags):
@@ -535,6 +622,8 @@ class CachedTagNaturalLanguageConverter:
         if self._owns_session:
             self.session.trust_env = False
         self.resolver = resolver or socket.getaddrinfo
+        self._pinned_prefix = None
+        self._request_proxies = {}
 
     def close(self):
         if self._owns_session and self.session is not None:
@@ -553,6 +642,7 @@ class CachedTagNaturalLanguageConverter:
         default,
         backend,
         endpoint_policy,
+        config=None,
     ):
         base_url, hostname, port, addresses = _validate_endpoint_details(
             endpoint,
@@ -562,8 +652,20 @@ class CachedTagNaturalLanguageConverter:
             self.resolver,
         )
         policy = _normalize_endpoint_policy(endpoint_policy)
-        if self._owns_session:
-            self.session.trust_env = policy == ENDPOINT_POLICY_UNRESTRICTED
+        self._request_proxies = _transport_proxies(config or NaturalLanguageConfig(), base_url)
+        if policy != ENDPOINT_POLICY_UNRESTRICTED and requests.utils.select_proxy(
+            base_url, self._request_proxies
+        ):
+            raise NaturalLanguageConversionError(
+                "当前端点安全策略需要固定目标 IP，不能通过代理连接。请选择直连，或明确将端点策略设为 unrestricted。"
+            )
+        self.session.trust_env = False
+        self.session.proxies = {}
+        if self._pinned_prefix is not None:
+            previous = self.session.adapters.pop(self._pinned_prefix, None)
+            if previous is not None:
+                previous.close()
+            self._pinned_prefix = None
         if not addresses:
             return base_url, ""
         if not self._owns_session or not hasattr(self.session, "mount"):
@@ -575,8 +677,50 @@ class CachedTagNaturalLanguageConverter:
         host_header = f"[{hostname}]" if ":" in hostname else hostname
         if port != default_port:
             host_header = f"{host_header}:{port}"
-        self.session.mount(f"{parsed.scheme}://{parsed.netloc}/", adapter)
+        self._pinned_prefix = f"{parsed.scheme}://{parsed.netloc}/"
+        self.session.mount(self._pinned_prefix, adapter)
         return base_url, host_header
+
+    def discover_models(self, config):
+        if config.backend not in {BACKEND_OPENAI, BACKEND_OLLAMA}:
+            raise NaturalLanguageConversionError("请先选择 Ollama 或 OpenAI 兼容 LLM")
+        default = DEFAULT_OLLAMA_ENDPOINT if config.backend == BACKEND_OLLAMA else DEFAULT_OPENAI_ENDPOINT
+        try:
+            base_url, host_header = self._validated_transport(
+                config.endpoint, default, config.backend, config.endpoint_policy, config
+            )
+            headers = {}
+            if host_header:
+                headers["Host"] = host_header
+            if str(config.api_key or "").strip():
+                headers["Authorization"] = f"Bearer {str(config.api_key).strip()}"
+            response = self.session.get(
+                _models_url(base_url, config.backend), headers=headers,
+                timeout=_normalize_timeout(config.timeout), allow_redirects=False,
+                stream=True, proxies=self._request_proxies,
+            )
+            try:
+                _reject_redirect_response(response)
+                response.raise_for_status()
+                payload = _read_json_response(response)
+            finally:
+                response.close()
+            key = "models" if config.backend == BACKEND_OLLAMA else "data"
+            entries = payload.get(key) if isinstance(payload, dict) else None
+            if not isinstance(entries, list):
+                raise NaturalLanguageConversionError("模型列表响应格式无效")
+            models = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                value = (entry.get("name") or entry.get("model")) if config.backend == BACKEND_OLLAMA else entry.get("id")
+                if isinstance(value, str) and value.strip() and value.strip() not in models:
+                    models.append(value.strip())
+            return models
+        except (requests.RequestException, NaturalLanguageConversionError) as error:
+            raise NaturalLanguageConversionError(
+                "检测模型失败: " + _safe_transport_error(error, config)
+            ) from None
 
     def convert(self, tags, config, examples=None):
         if config.backend == BACKEND_OFF:
@@ -636,11 +780,7 @@ class CachedTagNaturalLanguageConverter:
         )
         system_prompt = str(
             config.system_prompt
-            or (
-                KREA2_SYSTEM_PROMPT
-                if config.preset == PRESET_KREA2
-                else DEFAULT_SYSTEM_PROMPT
-            )
+            or SYSTEM_PROMPTS.get(config.preset, DEFAULT_SYSTEM_PROMPT)
         ).strip()
         if few_shot_messages:
             system_prompt += (
@@ -671,6 +811,7 @@ class CachedTagNaturalLanguageConverter:
                     config.api_key,
                     timeout,
                     config.endpoint_policy,
+                    config,
                 )
             if config.backend == BACKEND_OPENAI:
                 return self._request_openai_compatible(
@@ -680,16 +821,19 @@ class CachedTagNaturalLanguageConverter:
                     config.api_key,
                     timeout,
                     config.endpoint_policy,
+                    config,
                 )
         except requests.Timeout as error:
-            raise NaturalLanguageConversionError(f"模型请求超时: {error}") from error
+            raise NaturalLanguageConversionError(f"模型请求超时: {_safe_transport_error(error, config)}") from None
         except requests.HTTPError as error:
             status_code = getattr(getattr(error, "response", None), "status_code", "unknown")
             raise NaturalLanguageConversionError(
-                f"妯″瀷鏈嶅姟杩斿洖 HTTP {status_code}: {error}"
-            ) from error
+                f"模型服务返回 HTTP {status_code}: {_safe_transport_error(error, config)}"
+            ) from None
         except requests.RequestException as error:
-            raise NaturalLanguageConversionError(f"模型请求失败: {error}") from error
+            raise NaturalLanguageConversionError(f"模型请求失败: {_safe_transport_error(error, config)}") from None
+        except NaturalLanguageConversionError as error:
+            raise NaturalLanguageConversionError(_safe_transport_error(error, config)) from None
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise NaturalLanguageConversionError(f"无法解析模型响应: {error}") from error
 
@@ -703,12 +847,14 @@ class CachedTagNaturalLanguageConverter:
         api_key,
         timeout,
         endpoint_policy,
+        config=None,
     ):
         base_url, host_header = self._validated_transport(
             endpoint,
             DEFAULT_OLLAMA_ENDPOINT,
             BACKEND_OLLAMA,
             endpoint_policy,
+            config,
         )
         if base_url.endswith("/api/chat"):
             url = base_url
@@ -733,6 +879,7 @@ class CachedTagNaturalLanguageConverter:
             timeout=timeout,
             allow_redirects=False,
             stream=True,
+            proxies=self._request_proxies,
         )
         try:
             _reject_redirect_response(response)
@@ -750,12 +897,14 @@ class CachedTagNaturalLanguageConverter:
         api_key,
         timeout,
         endpoint_policy,
+        config=None,
     ):
         base_url, host_header = self._validated_transport(
             endpoint,
             DEFAULT_OPENAI_ENDPOINT,
             BACKEND_OPENAI,
             endpoint_policy,
+            config,
         )
         use_responses_api = base_url.endswith("/responses")
         if use_responses_api:
@@ -790,6 +939,7 @@ class CachedTagNaturalLanguageConverter:
             timeout=timeout,
             allow_redirects=False,
             stream=True,
+            proxies=self._request_proxies,
         )
         try:
             _reject_redirect_response(response)

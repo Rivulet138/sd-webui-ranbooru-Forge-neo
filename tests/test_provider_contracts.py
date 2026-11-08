@@ -89,9 +89,9 @@ class ProviderRequestContractTests(unittest.TestCase):
             ("XBooru", {"id": 3, "tags": "one", "directory": "d", "image": "b.jpg"}, "pid=0", "one"),
             ("Rule34", {"id": 4, "tags": "one"}, "pid=0", "one"),
             ("Safebooru", {"id": 5, "tag_string": "one", "large_file_url": "https://img.test/a.jpg"}, "page=1", "one"),
-            ("Konachan", {"id": 6, "tags": "one"}, "page=0", "one"),
+            ("Konachan", {"id": 6, "tags": "one"}, "page=1", "one"),
             ("Yandere", {"id": 7, "tags": "one"}, "page=0", "one"),
-            ("AIBooru", {"id": 8, "tag_string": "one"}, "page=0", "one"),
+            ("AIBooru", {"id": 8, "tag_string": "one"}, "page=1", "one"),
             ("Danbooru", {"id": 9, "tag_string": "one"}, "page=1", "one"),
         ]
 
@@ -107,6 +107,8 @@ class ProviderRequestContractTests(unittest.TestCase):
                 self.assertEqual(len(result["post"]), 1)
                 self.assertEqual(result["post"][0].get("tags"), expected_tags)
                 requested_url = client.fetch_with_retry.call_args.args[0]
+                if provider == "Konachan":
+                    self.assertTrue(requested_url.startswith("https://konachan.net/post.json?"))
                 self.assertIn(page_marker, requested_url)
                 self.assertIn("tags=one%20two", requested_url)
 

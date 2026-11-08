@@ -198,6 +198,8 @@ except ImportError:
 
 
 tag_cache_manager = TagCacheManager(user_cache_dir)
+_cache_status_snapshot = None
+_cache_status_lock = threading.Lock()
 _natural_batch_cancel = threading.Event()
 _natural_batch_cancel_events: dict[str, threading.Event] = {}
 _natural_batch_cancel_lock = threading.Lock()
@@ -411,6 +413,8 @@ class CredentialsManager:
         rag_top_k=3,
         rag_min_percentile=75,
         rag_context_chars=3000,
+        proxy_mode="system",
+        proxy_url="",
     ):
         """Persist the complete LLM conversion configuration, including API Key."""
         try:
@@ -439,6 +443,8 @@ class CredentialsManager:
                 "model": str(model or "").strip(),
                 "api_key": str(api_key or "").strip() or existing_key,
                 "timeout": timeout_value,
+                "proxy_mode": proxy_mode if proxy_mode in ("system", "direct", "custom") else "system",
+                "proxy_url": str(proxy_url or "").strip(),
             }
             credentials["natural_language"] = settings
             self._save_credentials(credentials)
@@ -923,7 +929,7 @@ class Safebooru(Booru):
 class Konachan(Booru):
 
     def __init__(self):
-        super().__init__('konachan', f'https://konachan.com/post.json?limit={POST_AMOUNT}')
+        super().__init__('konachan', f'https://konachan.net/post.json?limit={POST_AMOUNT}')
 
     def get_data(self, add_tags, max_pages=10, id=''):
         max_pages = _normalize_max_pages(max_pages)
@@ -949,7 +955,8 @@ class Konachan(Booru):
     def get_data_page(self, add_tags, page=0, id=''):
         if id:
             add_tags = ''
-        url = f"{self.base_url}&page={page}{id}{add_tags}"
+        api_page = max(1, int(page) + 1)
+        url = f"{self.base_url}&page={api_page}{id}{add_tags}"
         self.booru_url = url
         res = self.fetch_with_retry(url, timeout=10)
         data = _response_posts_or_raise(res, "Konachan page")
@@ -1032,7 +1039,8 @@ class AIBooru(Booru):
     def get_data_page(self, add_tags, page=0, id='', tag_categories=None):
         if id:
             add_tags = ''
-        url = f"{self.base_url}&page={page}{id}{add_tags}"
+        api_page = max(1, int(page) + 1)
+        url = f"{self.base_url}&page={api_page}{id}{add_tags}"
         self.booru_url = url
         res = self.fetch_with_retry(url)
         data = _response_posts_or_raise(res, "AIBooru page")
@@ -2367,74 +2375,8 @@ class Script(scripts.Script):
         return f"第 {record['position']} 条 | {' | '.join(meta)}\n{tag_preview}"
 
     @staticmethod
-    def _format_delete_preview(result):
-        if not result.get("ok"):
-            return result.get("message", "预览失败")
-        lines = [
-            f"{result.get('title', '删除预览')}: 将删除 {result.get('count', 0)} 条"
-        ]
-        requested = result.get("requested")
-        if requested is not None and requested != result.get("count"):
-            lines[0] += f"（请求 {requested} 个序号，忽略不存在/重复项）"
-        if not result.get("sample"):
-            lines.append("没有命中记录，当前缓存不会被改变。")
-            return "\n".join(lines)
-        lines.append("样本：")
-        for record in result.get("sample", []):
-            tags = str(record.get("tags_prompt") or "")
-            tag_preview = tags[:140] + ("..." if len(tags) > 140 else "")
-            meta = []
-            if record.get("booru"):
-                meta.append(str(record["booru"]))
-            if record.get("post_id"):
-                meta.append(f"post {record['post_id']}")
-            if record.get("score") not in (None, ""):
-                meta.append(f"score {record.get('score', 0)}")
-            prefix = f"第 {record.get('position', '?')} 条"
-            if meta:
-                prefix += f" | {' | '.join(meta)}"
-            lines.append(f"{prefix}\n{tag_preview}")
-        return "\n".join(lines)
-
-    @staticmethod
     def _cache_preview_next():
         return Script._format_cache_preview(tag_cache_manager.get_next_preview())
-
-    @staticmethod
-    def _cache_preview_delete_all():
-        return Script._format_delete_preview(tag_cache_manager.preview_delete_all())
-
-    @staticmethod
-    def _cache_preview_delete_by_id(tag_id):
-        stable_id = Script._parse_cache_id(tag_id)
-        if stable_id is None:
-            return "请输入搜索结果中的内部 ID"
-        record = tag_cache_manager.get_record_by_id(stable_id)
-        if not record:
-            return f"未找到内部 ID {stable_id}"
-        record = dict(record)
-        record["position"] = f"ID {stable_id}"
-        return Script._format_delete_preview(
-            {
-                "ok": True,
-                "title": "按内部 ID 删除预览",
-                "count": 1,
-                "requested": 1,
-                "sample": [record],
-            }
-        )
-
-    @staticmethod
-    def _cache_preview_delete_by_position_range(position_spec):
-        if not str(position_spec or "").strip():
-            return "请输入要预览删除的缓存序号或范围，例如 100-140, 150"
-        return Script._format_delete_preview(tag_cache_manager.preview_delete_by_positions(position_spec))
-
-    @staticmethod
-    def _cache_preview_delete_by_tags(tags):
-        if not str(tags or "").strip():
-            return "请输入要预览删除的 tag，例如 comic,text,speech_bubble"
-        return Script._format_delete_preview(tag_cache_manager.preview_delete_by_any_tags(tags))
 
     @staticmethod
     def _cache_get_next_and_set(
@@ -2515,23 +2457,96 @@ class Script(scripts.Script):
 
     @staticmethod
     def _save_natural_language_settings(
-        preset,
-        endpoint,
-        model,
-        api_key,
-        timeout,
+        preset, endpoint, model, api_key, timeout, proxy_mode="system", proxy_url="",
     ):
         settings = credentials_manager.save_natural_language_settings(
-            preset,
-            NATURAL_LANGUAGE_OPENAI,
-            NATURAL_LANGUAGE_ENDPOINT_UNRESTRICTED,
-            endpoint,
-            model,
-            api_key,
-            timeout,
+            preset, NATURAL_LANGUAGE_OPENAI, NATURAL_LANGUAGE_ENDPOINT_UNRESTRICTED,
+            endpoint, model, api_key, timeout, proxy_mode=proxy_mode, proxy_url=proxy_url,
         )
-        key_status = "已保存 API Key" if settings["api_key"] else "API Key 为空"
-        return f"LLM 设置已保存；{key_status}。"
+        key_status = "API Key 已保存" if settings["api_key"] else "未设置 API Key"
+        return f"已保存连接与模型：{settings['model'] or '尚未选择模型'}；{key_status}。"
+
+    @staticmethod
+    def _saved_natural_language_status():
+        settings = credentials_manager.get_natural_language_settings()
+        if not settings:
+            return "尚未保存连接与模型。"
+        key_note = "；API Key 已保存，留空沿用" if settings.get("api_key") else ""
+        return f"已加载模型：{settings.get('model') or '尚未选择'}{key_note}。"
+
+    @staticmethod
+    def _detect_natural_language_models(endpoint, api_key, timeout, model, proxy_mode="system", proxy_url=""):
+        saved = credentials_manager.get_natural_language_settings()
+        key = str(api_key or "").strip()
+        if not key and str(saved.get("endpoint", "")).strip() == str(endpoint or "").strip():
+            key = str(saved.get("api_key", ""))
+        config = NaturalLanguageConfig(
+            backend=NATURAL_LANGUAGE_OPENAI, endpoint=str(endpoint or ""),
+            model=str(model or ""), api_key=key, timeout=timeout,
+            endpoint_policy=NATURAL_LANGUAGE_ENDPOINT_UNRESTRICTED,
+            proxy_mode=proxy_mode, proxy_url=proxy_url,
+        )
+        try:
+            with CachedTagNaturalLanguageConverter() as converter:
+                models = converter.discover_models(config)
+            if not models:
+                return gr.skip(), "服务未返回可用模型，可手动输入模型 ID。"
+            selected = str(model or "").strip() or models[0]
+            choices = models if selected in models else [selected, *models]
+            note = "；当前模型未在检测列表中，已保留" if selected not in models else ""
+            return gr.update(choices=choices, value=selected), f"检测到 {len(models)} 个模型{note}。选择后点击“保存连接与模型”。"
+        except Exception as error:
+            return gr.skip(), f"模型检测失败：{redact_sensitive(error)}。可检查连接方式或手动输入模型 ID。"
+
+    @staticmethod
+    def _poll_cache_live_status(displayed_status, displayed_natural):
+        global _cache_status_snapshot
+        with _cache_status_lock:
+            status, natural, _cache_status_snapshot = Script._cache_live_status(_cache_status_snapshot)
+        return (
+            gr.skip() if status == displayed_status else status,
+            gr.skip() if natural == displayed_natural else natural,
+        )
+
+    @staticmethod
+    def _cache_live_status(previous_snapshot):
+        # Poll only filesystem metadata when nothing changed, including SQLite WAL writes.
+        signature = []
+        for suffix in ("", "-wal"):
+            try:
+                info = os.stat(tag_cache_manager.db_path + suffix)
+                signature.append((info.st_mtime_ns, info.st_size))
+            except FileNotFoundError:
+                signature.append(None)
+        if previous_snapshot and signature == previous_snapshot.get("signature"):
+            # Reassert the latest values: a delayed operation response may have
+            # overwritten either field after the preceding poll completed.
+            return previous_snapshot["status"], previous_snapshot["natural"], previous_snapshot
+        snapshot = {
+            "signature": signature,
+            "status": tag_cache_manager.get_status(),
+            "natural": Script._natural_language_cache_status(),
+        }
+        return snapshot["status"], snapshot["natural"], snapshot
+
+    @staticmethod
+    def _cache_select_result(rows, prefer_natural, evt: gr.SelectData):
+        try:
+            row = rows[int(evt.index[0])]
+            record_id = int(row[-1])
+        except (TypeError, ValueError, IndexError):
+            return None, "请选择搜索结果中的一行。"
+        prompt = tag_cache_manager.get_by_id(record_id, prefer_natural=prefer_natural)
+        return record_id, prompt or "该记录已被删除，请重新搜索。"
+
+    @staticmethod
+    def _cache_export_download(file_format):
+        try:
+            result = tag_cache_manager.export_records(file_format)
+            scope = f"{result['count']}/{result['total_count']} 条" if result.get("truncated") else f"{result['count']} 条"
+            return f"已导出 {scope}，点击文件下载。", gr.update(value=result["path"], visible=True)
+        except Exception as error:
+            return f"导出失败：{error}", gr.update(value=None, visible=False)
 
     @staticmethod
     def _clear_natural_language_settings():
@@ -2539,9 +2554,11 @@ class Script(scripts.Script):
         return (
             PRESET_KREA2,
             "",
-            "",
+            gr.update(choices=[], value=None),
             "",
             120,
+            "system",
+            gr.update(value="", visible=False),
             "已清除保存的 LLM 设置和 API Key。",
         )
 
@@ -2599,6 +2616,8 @@ class Script(scripts.Script):
         api_key,
         timeout,
         cancel_event=None,
+        proxy_mode="system",
+        proxy_url="",
     ):
         cancel_event = cancel_event or _natural_batch_cancel
         if not str(position_spec or "").strip():
@@ -2622,6 +2641,8 @@ class Script(scripts.Script):
                 model,
                 api_key,
                 timeout,
+                proxy_mode=proxy_mode,
+                proxy_url=proxy_url,
             )
         except OSError as error:
             yield (
@@ -2656,6 +2677,8 @@ class Script(scripts.Script):
             timeout=saved_settings["timeout"],
             preset=saved_settings["preset"],
             endpoint_policy=NATURAL_LANGUAGE_ENDPOINT_UNRESTRICTED,
+            proxy_mode=saved_settings.get("proxy_mode", "system"),
+            proxy_url=saved_settings.get("proxy_url", ""),
         )
 
         converter = CachedTagNaturalLanguageConverter()
@@ -2819,6 +2842,8 @@ class Script(scripts.Script):
         api_key,
         timeout,
         cancel_id="",
+        proxy_mode="system",
+        proxy_url="",
     ):
         event_key, cancel_event = _natural_cancel_event(cancel_id)
         cancel_event.clear()
@@ -2832,6 +2857,8 @@ class Script(scripts.Script):
                 api_key,
                 timeout,
                 cancel_event,
+                proxy_mode,
+                proxy_url,
             )
         finally:
             cancel_event.clear()
@@ -2948,6 +2975,10 @@ class Script(scripts.Script):
     def ui(self, is_img2img):
         default_booru = "safebooru"
         saved_natural_settings = credentials_manager.get_natural_language_settings()
+        def saved_value(key, default=""):
+            # Gradio callable values reload the credential store for each new page session.
+            return lambda: credentials_manager.get_natural_language_settings().get(key, default)
+
         saved_natural_preset = saved_natural_settings.get("preset", PRESET_KREA2)
         if saved_natural_preset not in NATURAL_LANGUAGE_PRESETS:
             saved_natural_preset = PRESET_KREA2
@@ -2972,18 +3003,17 @@ class Script(scripts.Script):
         input_row = self.input_row[is_img2img] or gr.Row()
         action_row = self.action_row[is_img2img] or gr.Row()
         view_suffix = "_img2img" if is_img2img else ""
-        view_label = "图生图 Img2Img" if is_img2img else "文生图 Txt2Img"
         with row_container:
             with input_row:
                 with gr.Column(scale=2, min_width=220):
-                    tags = gr.Textbox(lines=1, label=f"搜索 Tag · {view_label}", elem_id=f"ranbooru_tags{view_suffix}", elem_classes=["ranbooru-input", "ranbooru-view-input"])
+                    tags = gr.Textbox(lines=1, label="搜索 Tag", elem_id=f"ranbooru_tags{view_suffix}", elem_classes=["ranbooru-input", "ranbooru-view-input"])
                 with gr.Column(scale=8):
-                    tag_prompt_input = gr.Textbox(lines=3, label=f"Prompt · {view_label}", elem_id=f"ranbooru_tag_prompt{view_suffix}", elem_classes=["ranbooru-input", "ranbooru-view-input"])
+                    tag_prompt_input = gr.Textbox(lines=3, label="Prompt", elem_id=f"ranbooru_tag_prompt{view_suffix}", elem_classes=["ranbooru-input", "ranbooru-view-input"])
             with action_row:
                 with gr.Column(scale=2, min_width=220):
-                    generate_prompt_btn = gr.Button("生成", elem_id=f"ranbooru_generate_prompt{view_suffix}", elem_classes=["ranbooru-primary-action", "ranbooru-view-action"])
+                    generate_prompt_btn = gr.Button("生成提示词", elem_id=f"ranbooru_generate_prompt{view_suffix}", elem_classes=["ranbooru-primary-action", "ranbooru-view-action"])
                 with gr.Column(scale=8):
-                    with gr.Accordion(label=f"高级选项 · Ranbooru · {view_label}", open=False, elem_id=f"ranbooru_online_workspace{view_suffix}", elem_classes=["ranbooru-panel"]):
+                    with gr.Accordion(label="Ranbooru", open=False, elem_id=f"ranbooru_online_workspace{view_suffix}", elem_classes=["ranbooru-panel"]):
                         enabled = gr.Checkbox(label="Enabled", value=False)
                         with gr.Row():
                             with gr.Column(scale=1):
@@ -3069,308 +3099,250 @@ class Script(scripts.Script):
                             use_same_seed = gr.Checkbox(label="Use same seed for all pictures", value=False)
                             use_cache = gr.Checkbox(label="Use cache", value=True)
 
-                    # ─── 本地缓存工作区 ────────────────────────────────────────
-                    with gr.Accordion(
-                        "本地缓存工作区",
-                        open=False,
-                        elem_id="ranbooru_cache_workspace",
-                        elem_classes=["ranbooru-cache-workspace"],
-                    ):
-                        with gr.Tabs(elem_id="ranbooru_cache_tabs", elem_classes=["ranbooru-cache-tabs"]):
-                            with gr.Tab("缓存采集", elem_id="ranbooru_tab_collect"):
-                                gr.Markdown("### 采集条件")
-                                gr.Markdown(
-                                    "远端搜索使用上方唯一的 Tags to Search；下面三个字段只对返回帖子做本地缓存过滤。"
-                                )
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_status_display = gr.Textbox(
-                                        elem_id="ranbooru_cache_status",
-                                        label="缓存状态", value=tag_cache_manager.get_status(),
-                                        interactive=False, lines=1
-                                    )
-                                    cache_refresh_status_btn = gr.Button("刷新状态")
+                            # The cache workflow is shared; DOM IDs remain unique per Forge view.
+                        cache_status_display = gr.Textbox(
+                            label="缓存状态", value=tag_cache_manager.get_status,
+                            elem_id=f"ranbooru_cache_status{view_suffix}",
+                            interactive=False, lines=2, elem_classes=["ranbooru-live-status"],
+                        )
+                        cache_status_timer = gr.Timer(3)
+                        with gr.Tabs(selected="collect", elem_id=f"ranbooru_cache_tabs{view_suffix}", elem_classes=["ranbooru-cache-tabs"]):
+                            with gr.Tab("缓存采集", id="collect", elem_id=f"ranbooru_tab_collect{view_suffix}"):
+                                with gr.Column(elem_classes=["ranbooru-workflow-panel", "ranbooru-collect-panel"]):
+                                    with gr.Column(elem_classes=["ranbooru-section"]):
+                                        gr.Markdown("### 采集设置")
+                                        with gr.Row(elem_classes=["ranbooru-form-row", "ranbooru-collect-scope"]):
+                                            cache_pages = gr.Number(label="采集页数", minimum=1, maximum=100, value=5, step=1, precision=0)
+                                            cache_start_page = gr.Number(label="起始页", minimum=1, maximum=100000, value=1, step=1, precision=0)
+                                            cache_append_mode = gr.Checkbox(label="追加到现有缓存", value=True)
+                                            cache_dedupe = gr.Checkbox(label="完全相同 Tag 自动去重", value=True, interactive=False)
+                                        with gr.Row(elem_classes=["ranbooru-collect-filter-grid"]):
+                                            with gr.Column(scale=2, min_width=260):
+                                                with gr.Row(elem_classes=["ranbooru-form-row"]):
+                                                    cache_min_score_enabled = gr.Checkbox(label="启用最低 Score 过滤", value=False)
+                                                    cache_min_score = gr.Number(label="最低 Score", value=0, step=1, precision=0)
+                                            with gr.Column(scale=3, min_width=320):
+                                                with gr.Row(elem_classes=["ranbooru-form-row"]):
+                                                    cache_keep_all_tags = gr.Textbox(label="必须全部包含", lines=1)
+                                                    cache_keep_any_tags = gr.Textbox(label="必须任意包含", lines=1)
+                                                cache_exclude_tags = gr.Textbox(label="排除任意 Tag", lines=1)
+                                        with gr.Row(elem_classes=["ranbooru-actions"]):
+                                            cache_fetch_btn = gr.Button("开始采集", variant="primary")
+                                        cache_fetch_result = gr.Textbox(label="采集结果", interactive=False, lines=2)
 
-                                gr.Markdown("#### 爬取设置")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_pages = gr.Number(label="爬取页数", minimum=1, maximum=100, value=5, step=1, precision=0)
-                                    cache_start_page = gr.Number(label="从第几页开始缓存", minimum=1, maximum=100000, value=1, step=1, precision=0)
-                                    cache_append_mode = gr.Checkbox(label="追加模式（不覆盖已有缓存）", value=True)
-                                    cache_dedupe = gr.Checkbox(label="强制入库去重（完全相同 Tag 必删）", value=True, interactive=False)
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_min_score_enabled = gr.Checkbox(label="启用最低分过滤", value=False)
-                                    cache_min_score = gr.Number(label="最低 Score", value=0, step=1, precision=0)
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_keep_all_tags = gr.Textbox(
-                                        label="缓存必须全部包含",
-                                        placeholder="例如: kafuu_chino",
-                                        lines=1,
+                                    with gr.Column(elem_classes=["ranbooru-section"]):
+                                        gr.Markdown("### 生成使用方式")
+                                        with gr.Row(elem_classes=["ranbooru-form-row", "ranbooru-generation-settings"]):
+                                            use_local_cache_gen = gr.Checkbox(label="生成时使用缓存", value=False)
+                                            use_local_cache_loop = gr.Checkbox(label="读到末尾后循环", value=True)
+                                            use_preconverted_cache_prompt = gr.Checkbox(
+                                                label="优先使用转换后的 Prompt", value=False,
+                                            )
+                                            cache_prompt_write_mode = gr.Dropdown(
+                                                ["追加到后面", "追加到前面", "替换", "只输出"],
+                                                label="提示词写入方式", value="追加到后面",
+                                            )
+                            with gr.Tab("自然语言转换", id="natural", elem_id=f"ranbooru_tab_natural{view_suffix}", visible=True):
+                                with gr.Column(elem_classes=["ranbooru-natural-panel"]):
+                                    cache_natural_language_status = gr.Textbox(
+                                        label="转换状态",
+                                        value=self._natural_language_cache_status,
+                                        interactive=False,
+                                        lines=2,
+                                        elem_classes=["ranbooru-status"],
                                     )
-                                    cache_keep_any_tags = gr.Textbox(
-                                        label="缓存必须任意包含",
-                                        placeholder="例如: 1girl,2girls",
-                                        lines=1,
-                                    )
-                                cache_exclude_tags = gr.Textbox(
-                                    label="缓存排除 Tag（命中任意一个就不入库）",
-                                    placeholder="例如: comic,text,speech_bubble,english_text",
-                                    lines=1,
-                                )
-                                cache_fetch_btn = gr.Button("开始批量爬取", variant="primary")
-                                cache_fetch_result = gr.Textbox(label="爬取结果", interactive=False, lines=2)
 
-                            with gr.Tab("浏览与联动", elem_id="ranbooru_tab_browse"):
-                                gr.Markdown("### 浏览与使用")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_loop_mode = gr.Checkbox(label="循环播放（到末尾后从头开始）", value=True)
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_next_btn = gr.Button("取出下一条")
-                                    cache_next_set_btn = gr.Button("取出并设置到提示词", variant="primary")
-                                    cache_prompt_write_mode = gr.Dropdown(
-                                        ["追加到后面", "追加到前面", "替换", "只输出"],
-                                        label="写入模式",
-                                        value="追加到后面"
-                                    )
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_lookup_id = gr.Textbox(label="按缓存序号取 Tag", placeholder="例如: 110", lines=1)
-                                    cache_lookup_id_btn = gr.Button("按序号取出")
-                                    cache_lookup_id_set_btn = gr.Button("按序号写入 Tag Prompt")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_jump_position = gr.Number(label="跳转到第几条", minimum=1, step=1, precision=0)
-                                    cache_jump_position_btn = gr.Button("跳转到该条")
-                                    cache_jump_take_btn = gr.Button("跳转并取出")
-                                    cache_jump_take_set_btn = gr.Button("跳转并写入 Tag Prompt", variant="primary")
-                                cache_jump_result = gr.Textbox(label="跳转结果", interactive=False, lines=1)
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_preview_next_btn = gr.Button("预览下一条")
-                                cache_preview_output = gr.Textbox(label="下一条预览", interactive=False, lines=3)
-                                cache_next_output = gr.Textbox(
-                                    elem_id="ranbooru_cache_current_prompt",
-                                    label="当前取出的 Tag / 转换后 Prompt",
-                                    interactive=False,
-                                    lines=3,
-                                )
-                                cache_current_record_id = gr.State("")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_send_prompt_studio_btn = gr.Button("送入 LLM")
-                                    cache_process_prompt_studio_btn = gr.Button(
-                                        "使用 LLM 处理并缓存",
-                                        variant="primary",
-                                    )
-                                    cache_process_prompt_studio_write_btn = gr.Button(
-                                        "处理并写入 Tag Prompt",
-                                        variant="secondary",
-                                    )
-                                cache_prompt_studio_result = gr.Textbox(
-                                    label="LLM 结果",
-                                    interactive=False,
-                                    lines=4,
-                                )
-                                cache_prompt_studio_status = gr.Textbox(
-                                    elem_id="ranbooru_llm_handoff_status",
-                                    label="联动状态",
-                                    interactive=False,
-                                    lines=2,
-                                )
+                                    gr.Markdown("### 连接与模型")
+                                    with gr.Row(elem_classes=["ranbooru-natural-config-grid"]):
+                                        with gr.Column(scale=3, min_width=320):
+                                            cache_natural_language_endpoint = gr.Textbox(
+                                                label="模型服务地址（OpenAI 兼容 HTTP）",
+                                                value=saved_value("endpoint"),
+                                                lines=1,
+                                            )
+                                            cache_natural_language_api_key = gr.Textbox(
+                                                label=(
+                                                    "API Key（已保存，无需重填）"
+                                                    if saved_natural_has_api_key
+                                                    else "API Key（可留空，取决于服务）"
+                                                ),
+                                                type="password",
+                                                value="",
+                                                placeholder=(
+                                                    "已保存到服务器；留空继续使用，输入新值可替换。"
+                                                    if saved_natural_has_api_key
+                                                    else "按服务要求填写；留空表示不发送鉴权头。"
+                                                ),
+                                                lines=1,
+                                            )
+                                            with gr.Row(elem_classes=["ranbooru-form-row"]):
+                                                cache_natural_language_proxy_mode = gr.Dropdown(
+                                                    choices=[("系统代理", "system"), ("直连", "direct"), ("自定义代理", "custom")],
+                                                    label="连接方式", value=saved_value("proxy_mode", "system"),
+                                                )
+                                                cache_natural_language_proxy_url = gr.Textbox(
+                                                    label="代理地址", value=saved_value("proxy_url"),
+                                                    visible=saved_natural_settings.get("proxy_mode") == "custom",
+                                                )
 
-                                gr.Markdown("### 生成使用方式")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    use_local_cache_gen = gr.Checkbox(label="生成时使用此缓存", value=False)
-                                    use_local_cache_loop = gr.Checkbox(label="生成时循环读取 (到末尾自动重头)", value=True)
-                                    use_preconverted_cache_prompt = gr.Checkbox(
-                                        label="优先使用已预转换的 Prompt",
-                                        value=False,
-                                        visible=False,
-                                    )
-                            with gr.Tab("自然语言转换", elem_id="ranbooru_tab_natural", visible=True):
-                                gr.Markdown(
-                                    "将缓存中的 Tag 转换为自然语言 Prompt。原始 Tag 始终保留，生成时可选择优先使用预转换 Prompt。"
-                                )
-                                cache_natural_language_status = gr.Textbox(
-                                    label="预转换状态",
-                                    value=self._natural_language_cache_status(),
-                                    interactive=False,
-                                    lines=1,
-                                    elem_classes=["ranbooru-status"],
-                                )
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_natural_language_positions = gr.Textbox(
-                                        label="选择可见序号 / 范围",
-                                        placeholder="例如：1-100,205-240,301",
-                                        lines=1,
-                                    )
-                                    cache_natural_language_only_missing = gr.Checkbox(
-                                        label="只转换尚未转换的记录",
-                                        value=True,
-                                    )
-                                cache_natural_language_preset = gr.Dropdown(
-                                    NATURAL_LANGUAGE_PRESETS,
-                                    label="自然语言预设",
-                                    value=saved_natural_preset,
-                                )
-                                cache_natural_language_timeout = gr.Number(
-                                    label="请求超时（秒）",
-                                    minimum=1,
-                                    maximum=300,
-                                    value=saved_natural_timeout,
-                                    step=1,
-                                    precision=0,
-                                )
-                                cache_natural_language_endpoint = gr.Textbox(
-                                    label="模型服务地址（OpenAI 兼容 HTTP）",
-                                    value=str(saved_natural_settings.get("endpoint", "")),
-                                    placeholder=(
-                                        "例如 https://api.openai.com/v1 或 "
-                                        "http://127.0.0.1:8000/v1/responses"
-                                    ),
-                                    lines=1,
-                                )
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_natural_language_model = gr.Textbox(
-                                        label="模型名称",
-                                        value=str(saved_natural_settings.get("model", "")),
-                                        placeholder="例如 qwen3:8b 或服务端提供的模型 ID",
-                                        lines=1,
-                                    )
-                                    cache_natural_language_api_key = gr.Textbox(
-                                        label=(
-                                            "API Key（已保存，无需重填）"
-                                            if saved_natural_has_api_key
-                                            else "API Key（可留空，取决于服务）"
-                                        ),
-                                        type="password",
-                                        value="",
-                                        placeholder=(
-                                            "已保存到服务器；留空继续使用，输入新值可替换。"
-                                            if saved_natural_has_api_key
-                                            else "按服务要求填写；留空表示不发送鉴权头。"
-                                        ),
-                                        lines=1,
-                                    )
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_natural_language_save_settings_btn = gr.Button(
-                                        "保存 LLM 设置（含 API Key）"
-                                    )
-                                    cache_natural_language_clear_settings_btn = gr.Button(
-                                        "清除保存的 LLM 设置"
-                                    )
-                                cache_natural_language_settings_status = gr.Textbox(
-                                    label="LLM 设置",
-                                    value=(
-                                        "已加载保存的 LLM 设置；API Key 无需重填。"
-                                        if saved_natural_has_api_key
-                                        else "已加载保存的 LLM 设置。"
-                                        if saved_natural_settings
-                                        else "尚未保存 LLM 设置。"
-                                    ),
-                                    interactive=False,
-                                    lines=1,
-                                )
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_natural_language_preview_btn = gr.Button(
-                                        "预览所选缓存"
-                                    )
-                                    cache_natural_language_convert_btn = gr.Button(
-                                        "批量整条转换并保存",
-                                        variant="primary",
-                                    )
-                                    cache_natural_language_cancel_btn = gr.Button(
-                                        "取消批量转换",
-                                        variant="stop",
-                                    )
-                                    cache_natural_cancel_id = gr.State(lambda: uuid.uuid4().hex)
-                                    cache_natural_language_clear_btn = gr.Button(
-                                        "清除所选已转换结果"
-                                    )
-                                    cache_natural_language_refresh_btn = gr.Button(
-                                        "刷新状态"
-                                    )
-                                cache_natural_language_preview = gr.Textbox(
-                                    label="预览 / 执行结果",
-                                    interactive=False,
-                                    lines=8,
-                                )
+                                        with gr.Column(scale=2, min_width=300):
+                                            with gr.Row(elem_classes=["ranbooru-form-row"]):
+                                                cache_natural_language_preset = gr.Dropdown(
+                                                    NATURAL_LANGUAGE_PRESETS,
+                                                    label="自然语言预设",
+                                                    value=saved_value("preset", saved_natural_preset),
+                                                    scale=2,
+                                                )
+                                                cache_natural_language_timeout = gr.Number(
+                                                    label="请求超时（秒）",
+                                                    minimum=1,
+                                                    maximum=300,
+                                                    value=saved_value("timeout", saved_natural_timeout),
+                                                    step=1,
+                                                    precision=0,
+                                                    scale=1,
+                                                )
+                                            with gr.Row(elem_classes=["ranbooru-form-row", "ranbooru-natural-model-row"]):
+                                                saved_model = str(saved_natural_settings.get("model", ""))
+                                                cache_natural_language_model = gr.Dropdown(
+                                                    choices=[saved_model] if saved_model else [],
+                                                    label="模型", value=saved_value("model", None),
+                                                    allow_custom_value=True,
+                                                    scale=3,
+                                                )
+                                                cache_natural_language_detect_btn = gr.Button(
+                                                    "检测可用模型", scale=1, min_width=140,
+                                                )
+                                            with gr.Row(elem_classes=["ranbooru-actions"]):
+                                                cache_natural_language_save_settings_btn = gr.Button(
+                                                    "保存连接与模型"
+                                                )
+                                                cache_natural_language_clear_settings_btn = gr.Button(
+                                                    "清除已保存设置"
+                                                )
 
-                            with gr.Tab("维护与导入导出", elem_id="ranbooru_tab_maintenance"):
-                                gr.Markdown("### 搜索与维护")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_search_keyword = gr.Textbox(label="搜索语法", placeholder="例如: +1girl +blue_eyes -2girls -text", lines=1)
-                                    cache_search_btn = gr.Button("搜索")
-                                cache_search_results = gr.Dataframe(
-                                    headers=["主缓存序号", "Booru", "Post ID", "Score", "Rating", "Tags", "内部 ID"],
-                                    label="搜索结果",
-                                    interactive=False,
-                                    wrap=True,
-                                    elem_classes=["ranbooru-table"],
-                                )
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_select_id = gr.Number(
-                                        label="搜索结果内部 ID",
-                                        minimum=1,
-                                        step=1,
-                                        precision=0,
-                                    )
-                                    cache_fill_btn = gr.Button("填充到输出")
-                                    cache_preview_delete_id_btn = gr.Button("预览此条")
-                                    cache_delete_id_btn = gr.Button("删除此条", variant="stop")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_reset_btn = gr.Button("重置索引")
-                                    cache_backup_btn = gr.Button("备份缓存")
-                                    cache_restore_deleted_btn = gr.Button("撤销上一次删除")
-                                    cache_preview_delete_all_btn = gr.Button("预览全部删除")
-                                    cache_delete_btn = gr.Button("删除全部缓存", variant="stop")
-                                    cache_compact_btn = gr.Button("手动清除完全一致 Tag", variant="secondary")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_delete_tags = gr.Textbox(
-                                        label="按包含 Tag 删除缓存",
-                                        placeholder="例如: comic,text,speech_bubble,english_text",
-                                        lines=1,
-                                    )
-                                    cache_preview_delete_tags_btn = gr.Button("预览删除这些 Tag")
-                                    cache_delete_tags_btn = gr.Button("删除包含这些 Tag", variant="stop")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_delete_range = gr.Textbox(
-                                        label="按序号/范围删除缓存",
-                                        placeholder="例如: 100-140, 150, 166",
-                                        lines=1,
-                                    )
-                                    cache_preview_delete_range_btn = gr.Button("预览删除这些序号")
-                                    cache_delete_range_btn = gr.Button("删除这些序号", variant="stop")
-                                cache_delete_preview = gr.Textbox(label="删除预览", elem_id="ranbooru_cache_delete_preview", interactive=False, lines=8)
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_similar_threshold = gr.Number(
-                                        label="相似去重阈值",
-                                        minimum=0.5,
-                                        maximum=1.0,
-                                        value=0.90,
-                                        step=0.01,
-                                    )
-                                    cache_similar_keep = gr.Number(
-                                        label="每组最多保留",
-                                        minimum=1,
-                                        maximum=20,
-                                        value=2,
-                                        step=1,
-                                        precision=0,
-                                    )
-                                    cache_compact_similar_btn = gr.Button("清除相似 Tag (>=90%)", variant="secondary")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_export_format = gr.Dropdown(["json", "csv"], label="导出格式", value="json", elem_id="ranbooru_cache_export_format")
-                                    cache_export_btn = gr.Button("导出缓存", elem_id="ranbooru_cache_export_btn")
-                                with gr.Row(elem_classes=["ranbooru-form-row"]):
-                                    cache_import_path = gr.File(
-                                        elem_id="ranbooru_cache_import_path",
-                                        label="上传要导入的 JSON / CSV",
-                                        file_count="single",
-                                        file_types=[".json", ".csv"],
-                                        type="filepath",
-                                    )
-                                    cache_import_append = gr.Checkbox(label="导入时追加", value=True)
-                                    cache_import_dedupe = gr.Checkbox(label="导入时按来源去重", value=True)
-                                    cache_import_preflight_btn = gr.Button("预检导入")
-                                    cache_import_btn = gr.Button("导入缓存", variant="primary")
-                                cache_import_export_result = gr.Textbox(label="导入/导出结果", elem_id="ranbooru_cache_import_result", interactive=False, lines=8)
-                                cache_manage_result = gr.Textbox(label="操作结果", interactive=False, lines=1)
+                                    with gr.Row(elem_classes=["ranbooru-natural-settings-row"]):
+                                        cache_natural_language_settings_status = gr.Textbox(
+                                            label="连接状态",
+                                            value=self._saved_natural_language_status,
+                                            interactive=False,
+                                            lines=2,
+                                        )
 
+                                    with gr.Column(elem_classes=["ranbooru-natural-task"]):
+                                        gr.Markdown("### 转换任务")
+                                        with gr.Row(elem_classes=["ranbooru-form-row"]):
+                                            cache_natural_language_positions = gr.Textbox(
+                                                label="转换范围（缓存序号）",
+                                                lines=1,
+                                                scale=4,
+                                            )
+                                            cache_natural_language_only_missing = gr.Checkbox(
+                                                label="只转换尚未转换的记录",
+                                                value=True,
+                                                scale=1,
+                                                min_width=220,
+                                            )
+                                        with gr.Row(elem_classes=["ranbooru-actions", "ranbooru-natural-actions"]):
+                                            cache_natural_language_preview_btn = gr.Button(
+                                                "预览所选缓存"
+                                            )
+                                            cache_natural_language_convert_btn = gr.Button(
+                                                "转换并保存",
+                                                variant="primary",
+                                            )
+                                            cache_natural_language_cancel_btn = gr.Button(
+                                                "停止转换",
+                                                variant="stop",
+                                            )
+                                            cache_natural_cancel_id = gr.State(lambda: uuid.uuid4().hex)
+                                            cache_natural_language_clear_btn = gr.Button(
+                                                "清除所选转换结果"
+                                            )
+                                        cache_natural_language_preview = gr.Textbox(
+                                            label="预览 / 执行结果",
+                                            interactive=False,
+                                            lines=5,
+                                        )
+
+                            with gr.Tab("缓存管理", id="manage", elem_id=f"ranbooru_tab_maintenance{view_suffix}"):
+                                with gr.Column(elem_classes=["ranbooru-workflow-panel", "ranbooru-manage-panel"]):
+                                    with gr.Column(elem_classes=["ranbooru-section"]):
+                                        gr.Markdown("### 查找记录")
+                                        with gr.Row(elem_classes=["ranbooru-form-row", "ranbooru-search-row"]):
+                                            cache_search_keyword = gr.Textbox(label="搜索缓存", lines=1, scale=4)
+                                            cache_search_btn = gr.Button("搜索缓存", scale=1, min_width=140)
+                                        cache_search_results = gr.Dataframe(
+                                            headers=["序号", "Booru", "Post ID", "Score", "分级", "Tag", "记录 ID"],
+                                            label="搜索结果", interactive=False, wrap=False, type="array",
+                                            column_widths=[72, 120, 112, 80, 72, 560, 96], height=360,
+                                            elem_id=f"ranbooru_cache_results{view_suffix}",
+                                            elem_classes=["ranbooru-table"],
+                                        )
+                                        with gr.Row(elem_classes=["ranbooru-manage-selection"]):
+                                            cache_select_id = gr.Number(
+                                                label="所选记录 ID", value=None, precision=0,
+                                                interactive=False, scale=1, min_width=160,
+                                            )
+                                            cache_record_output = gr.Textbox(
+                                                label="所选 Prompt", interactive=False, lines=3, scale=5,
+                                            )
+                                        cache_current_record_id = gr.State("")
+                                        with gr.Row(elem_classes=["ranbooru-actions"]):
+                                            cache_fill_btn = gr.Button("读取所选 Prompt")
+                                            cache_delete_id_btn = gr.Button("删除所选记录", variant="stop")
+                                        cache_manage_result = gr.Textbox(label="操作结果", interactive=False, lines=2)
+
+                                    with gr.Column(elem_classes=["ranbooru-section", "ranbooru-maintenance-stack"]):
+                                        gr.Markdown("### 维护工具")
+                                        with gr.Row(elem_classes=["ranbooru-form-row"]):
+                                            cache_delete_tags = gr.Textbox(label="包含任意 Tag", lines=1, scale=3)
+                                            cache_delete_tags_btn = gr.Button("删除匹配记录", variant="stop")
+                                        with gr.Row(elem_classes=["ranbooru-form-row"]):
+                                            cache_delete_range = gr.Textbox(label="序号或范围", lines=1, scale=3)
+                                            cache_delete_range_btn = gr.Button("删除该范围", variant="stop")
+                                        with gr.Row(elem_classes=["ranbooru-actions"]):
+                                            cache_reset_btn = gr.Button("从第一条重新读取")
+                                            cache_restore_deleted_btn = gr.Button("撤销上次删除")
+                                            cache_compact_btn = gr.Button("清理完全重复 Tag")
+                                        with gr.Row(elem_classes=["ranbooru-form-row"]):
+                                            cache_similar_threshold = gr.Number(label="相似度阈值", minimum=0.5, maximum=1.0, value=0.90, step=0.01)
+                                            cache_similar_keep = gr.Number(label="每组保留条数", minimum=1, maximum=20, value=2, step=1, precision=0)
+                                            cache_compact_similar_btn = gr.Button("清理相似 Tag")
+                                        with gr.Row(elem_classes=["ranbooru-actions"]):
+                                            cache_delete_btn = gr.Button("清空全部缓存", variant="stop")
+
+                            with gr.Tab("导入导出", id="transfer", elem_id=f"ranbooru_tab_transfer{view_suffix}"):
+                                with gr.Column(elem_classes=["ranbooru-workflow-panel", "ranbooru-transfer-panel"]):
+                                    with gr.Row(elem_classes=["ranbooru-transfer-grid"]):
+                                        with gr.Column(scale=1, min_width=280):
+                                            gr.Markdown("### 导入缓存")
+                                            cache_import_path = gr.File(
+                                                elem_id=f"ranbooru_cache_import_path{view_suffix}",
+                                                label="选择 JSON 或 CSV 文件", file_count="single",
+                                                file_types=[".json", ".csv"], type="filepath", height=120,
+                                            )
+                                            with gr.Row(elem_classes=["ranbooru-form-row"]):
+                                                cache_import_append = gr.Checkbox(label="追加导入", value=True)
+                                                cache_import_dedupe = gr.Checkbox(label="按来源去重", value=True)
+                                            with gr.Row(elem_classes=["ranbooru-actions"]):
+                                                cache_import_preflight_btn = gr.Button("检查文件")
+                                                cache_import_btn = gr.Button("导入缓存", variant="primary")
+                                        with gr.Column(scale=1, min_width=280):
+                                            gr.Markdown("### 导出与备份")
+                                            cache_export_format = gr.Dropdown(
+                                                ["json", "csv"], label="文件格式", value="json",
+                                                elem_id=f"ranbooru_cache_export_format{view_suffix}",
+                                            )
+                                            with gr.Row(elem_classes=["ranbooru-actions"]):
+                                                cache_export_btn = gr.Button("导出缓存", elem_id=f"ranbooru_cache_export_btn{view_suffix}")
+                                                cache_backup_btn = gr.Button("备份数据库")
+                                            cache_export_download = gr.File(label="下载导出文件", interactive=False, visible=False)
+                                    with gr.Column(elem_classes=["ranbooru-section", "ranbooru-transfer-result"]):
+                                        cache_import_export_result = gr.Textbox(
+                                            label="文件操作结果", elem_id=f"ranbooru_cache_import_result{view_suffix}",
+                                            interactive=False, lines=3,
+                                    )
 
         with InputAccordion(False, label="LoRAnado", elem_id=self.elem_id("lo_enable")) as lora_enabled:
             with gr.Group():
@@ -3409,10 +3381,23 @@ class Script(scripts.Script):
         )
 
         # ─── Tag Cache 事件绑定 ───────────────────────────────────────────
-        cache_refresh_status_btn.click(
-            fn=self._cache_refresh_status,
-            inputs=[],
-            outputs=[cache_status_display]
+        # Credentials own these defaults. Forge's ui-config.json must not restore
+        # an old model, endpoint, key, proxy, or cached status over the live values.
+        for component in (
+            cache_natural_language_preset, cache_natural_language_endpoint,
+            cache_natural_language_model, cache_natural_language_api_key,
+            cache_natural_language_timeout, cache_natural_language_proxy_mode,
+            cache_natural_language_proxy_url, cache_natural_language_settings_status,
+            cache_status_display, cache_natural_language_status, cache_select_id,
+            cache_record_output, cache_manage_result, cache_import_export_result,
+            cache_fetch_result, cache_natural_language_preview,
+        ):
+            component.do_not_save_to_config = True
+
+        cache_status_timer.tick(
+            fn=self._poll_cache_live_status, inputs=[cache_status_display, cache_natural_language_status],
+            outputs=[cache_status_display, cache_natural_language_status],
+            queue=False, show_progress="hidden",
         )
 
         cache_fetch_btn.click(
@@ -3427,77 +3412,20 @@ class Script(scripts.Script):
             outputs=[cache_fetch_result, cache_status_display]
         )
 
-        cache_next_btn.click(
-            fn=self._cache_get_next,
-            inputs=[cache_loop_mode, use_preconverted_cache_prompt],
-            outputs=[cache_next_output, cache_status_display, cache_current_record_id]
+        cache_natural_language_proxy_mode.change(
+            fn=lambda mode: gr.update(visible=mode == "custom"),
+            inputs=[cache_natural_language_proxy_mode], outputs=[cache_natural_language_proxy_url], queue=False,
         )
-
-        cache_send_prompt_studio_btn.click(
-            fn=_cache_send_to_prompt_studio,
-            inputs=[cache_next_output, cache_current_record_id],
-            outputs=[cache_prompt_studio_status],
-        ).then(
-            fn=None,
-            inputs=None,
-            outputs=None,
-            js="() => { window.llmPromptStudioAutoLoop?.focusHandoff?.(); }",
+        cache_natural_language_detect_btn.click(
+            fn=self._detect_natural_language_models,
+            inputs=[cache_natural_language_endpoint, cache_natural_language_api_key,
+                    cache_natural_language_timeout, cache_natural_language_model,
+                    cache_natural_language_proxy_mode, cache_natural_language_proxy_url],
+            outputs=[cache_natural_language_model, cache_natural_language_settings_status],
         )
-
-        cache_process_prompt_studio_btn.click(
-            fn=_cache_process_with_prompt_studio,
-            inputs=[cache_next_output, cache_current_record_id],
-            outputs=[cache_prompt_studio_result, cache_prompt_studio_status],
-        )
-
-        cache_process_prompt_studio_write_btn.click(
-            fn=_cache_process_and_write_prompt,
-            inputs=[cache_next_output, cache_current_record_id],
-            outputs=[cache_prompt_studio_result, cache_prompt_studio_status, tag_prompt_input],
-        )
-
-        cache_lookup_id_btn.click(
-            fn=self._cache_fill_by_position,
-            inputs=[cache_lookup_id, use_preconverted_cache_prompt],
-            outputs=[cache_next_output, cache_status_display, cache_current_record_id]
-        )
-
-        cache_lookup_id_set_btn.click(
-            fn=self._cache_fill_position_to_tag_prompt,
-            inputs=[
-                cache_lookup_id,
-                tag_prompt_input,
-                cache_prompt_write_mode,
-                use_preconverted_cache_prompt,
-            ],
-            outputs=[
-                cache_next_output,
-                cache_status_display,
-                tag_prompt_input,
-                cache_current_record_id,
-            ]
-        )
-
-        cache_jump_position_btn.click(
-            fn=self._cache_jump_to_position,
-            inputs=[cache_jump_position],
-            outputs=[cache_jump_result, cache_status_display]
-        )
-
-        cache_jump_take_btn.click(
-            fn=self._cache_jump_take,
-            inputs=[
-                cache_jump_position,
-                cache_loop_mode,
-                use_preconverted_cache_prompt,
-            ],
-            outputs=[cache_next_output, cache_status_display, cache_current_record_id]
-        )
-
-        cache_preview_next_btn.click(
-            fn=self._cache_preview_next,
-            inputs=[],
-            outputs=[cache_preview_output]
+        cache_search_results.select(
+            fn=self._cache_select_result, inputs=[cache_search_results, use_preconverted_cache_prompt],
+            outputs=[cache_select_id, cache_record_output],
         )
 
         cache_natural_language_save_settings_btn.click(
@@ -3508,6 +3436,8 @@ class Script(scripts.Script):
                 cache_natural_language_model,
                 cache_natural_language_api_key,
                 cache_natural_language_timeout,
+                cache_natural_language_proxy_mode,
+                cache_natural_language_proxy_url,
             ],
             outputs=[cache_natural_language_settings_status],
         )
@@ -3520,6 +3450,8 @@ class Script(scripts.Script):
                 cache_natural_language_model,
                 cache_natural_language_api_key,
                 cache_natural_language_timeout,
+                cache_natural_language_proxy_mode,
+                cache_natural_language_proxy_url,
                 cache_natural_language_settings_status,
             ],
         )
@@ -3543,6 +3475,8 @@ class Script(scripts.Script):
                 cache_natural_language_api_key,
                 cache_natural_language_timeout,
                 cache_natural_cancel_id,
+                cache_natural_language_proxy_mode,
+                cache_natural_language_proxy_url,
             ],
             outputs=[
                 cache_natural_language_preview,
@@ -3564,12 +3498,6 @@ class Script(scripts.Script):
                 cache_natural_language_status,
             ],
         )
-        cache_natural_language_refresh_btn.click(
-            fn=self._natural_language_cache_status,
-            inputs=[],
-            outputs=[cache_natural_language_status],
-        )
-
         cache_reset_btn.click(
             fn=self._cache_reset_index,
             inputs=[],
@@ -3586,12 +3514,6 @@ class Script(scripts.Script):
             fn=self._cache_restore_last_deleted,
             inputs=[cache_import_dedupe],
             outputs=[cache_manage_result, cache_status_display]
-        )
-
-        cache_preview_delete_all_btn.click(
-            fn=self._cache_preview_delete_all,
-            inputs=[],
-            outputs=[cache_delete_preview]
         )
 
         cache_delete_btn.click(
@@ -3612,18 +3534,6 @@ class Script(scripts.Script):
             outputs=[cache_manage_result, cache_status_display]
         )
 
-        cache_preview_delete_tags_btn.click(
-            fn=self._cache_preview_delete_by_tags,
-            inputs=[cache_delete_tags],
-            outputs=[cache_delete_preview]
-        )
-
-        cache_preview_delete_range_btn.click(
-            fn=self._cache_preview_delete_by_position_range,
-            inputs=[cache_delete_range],
-            outputs=[cache_delete_preview]
-        )
-
         cache_delete_range_btn.click(
             fn=self._cache_delete_by_position_range,
             inputs=[cache_delete_range],
@@ -3637,9 +3547,9 @@ class Script(scripts.Script):
         )
 
         cache_export_btn.click(
-            fn=self._cache_export,
+            fn=self._cache_export_download,
             inputs=[cache_export_format],
-            outputs=[cache_import_export_result]
+            outputs=[cache_import_export_result, cache_export_download]
         )
 
         cache_import_preflight_btn.click(
@@ -3663,19 +3573,13 @@ class Script(scripts.Script):
         cache_fill_btn.click(
             fn=self._cache_fill_by_id,
             inputs=[cache_select_id, use_preconverted_cache_prompt],
-            outputs=[cache_next_output, cache_manage_result, cache_current_record_id]
+            outputs=[cache_record_output, cache_manage_result, cache_current_record_id]
         )
 
         cache_delete_id_btn.click(
             fn=self._cache_delete_by_id,
             inputs=[cache_select_id],
             outputs=[cache_manage_result, cache_status_display]
-        )
-
-        cache_preview_delete_id_btn.click(
-            fn=self._cache_preview_delete_by_id,
-            inputs=[cache_select_id],
-            outputs=[cache_delete_preview]
         )
 
         target_prompt_box = self.prompt_area[1 if is_img2img else 0]
@@ -3696,63 +3600,11 @@ class Script(scripts.Script):
                 outputs=[prompt_output, target_prompt_box]
             )
 
-            # Tag Cache: 取出并设置到提示词
-            cache_next_set_btn.click(
-                fn=self._cache_get_next_and_set,
-                inputs=[
-                    cache_loop_mode,
-                    tag_prompt_input,
-                    target_prompt_box,
-                    cache_prompt_write_mode,
-                    use_preconverted_cache_prompt,
-                ],
-                outputs=[
-                    cache_next_output,
-                    cache_status_display,
-                    target_prompt_box,
-                    cache_current_record_id,
-                ]
-            )
-
-            cache_jump_take_set_btn.click(
-                fn=self._cache_jump_take_and_set,
-                inputs=[
-                    cache_jump_position,
-                    cache_loop_mode,
-                    tag_prompt_input,
-                    target_prompt_box,
-                    cache_prompt_write_mode,
-                    use_preconverted_cache_prompt,
-                ],
-                outputs=[
-                    cache_next_output,
-                    cache_status_display,
-                    target_prompt_box,
-                    cache_current_record_id,
-                ]
-            )
         else:
             generate_prompt_btn.click(
                 fn=self.generate_prompts_only,
                 inputs=[booru, max_pages, post_id, tags, remove_bad_tags, remove_tags, change_background, change_color, shuffle_tags, change_dash, mix_prompt, mix_amount, use_search_txt, choose_search_txt, use_remove_txt, choose_remove_txt, fringe_benefits, use_cache, api_key, user_id, save_credentials, mature_rating, sorting_order, limit_tags, max_tags, tag_categories],
                 outputs=[prompt_output]
-            )
-
-            # Tag Cache: 取出到输出框（无法设置到主提示词框）
-            cache_next_set_btn.click(
-                fn=self._cache_get_next,
-                inputs=[cache_loop_mode, use_preconverted_cache_prompt],
-                outputs=[cache_next_output, cache_status_display, cache_current_record_id]
-            )
-
-            cache_jump_take_set_btn.click(
-                fn=self._cache_jump_take,
-                inputs=[
-                    cache_jump_position,
-                    cache_loop_mode,
-                    use_preconverted_cache_prompt,
-                ],
-                outputs=[cache_next_output, cache_status_display, cache_current_record_id]
             )
 
         return [enabled, tags, booru, remove_bad_tags, max_pages, change_dash, same_prompt, fringe_benefits, remove_tags, use_img2img, denoising, use_last_img, change_background, change_color, shuffle_tags, post_id, mix_prompt, mix_amount, chaos_mode, negative_mode, chaos_amount, limit_tags, max_tags, sorting_order, mature_rating, lora_folder, lora_amount, lora_min, lora_max, lora_enabled, lora_custom_weights, lora_lock_prev, use_ip, use_search_txt, use_remove_txt, choose_search_txt, choose_remove_txt, crop_center, use_deepbooru, type_deepbooru, use_same_seed, use_cache, api_key, user_id, save_credentials, use_local_cache_gen, use_local_cache_loop, tag_categories, cache_prompt_write_mode, use_preconverted_cache_prompt]
