@@ -486,15 +486,18 @@ class TagCacheManager:
             return []
         positions = []
         seen = set()
-        for part in re.split(r"[,，\s]+", str(value).strip()):
+        spec = re.sub(r"(?<=\d)\s*([-~:：])\s*(?=\d)", r"\1", str(value).strip())
+        for part in re.split(r"[,，\s]+", spec):
             if len(positions) >= max_selection:
                 break
             if not part:
                 continue
-            match = re.fullmatch(r"(\d+)\s*[-~:：]\s*(\d+)", part)
+            match = re.fullmatch(r"(\d+)[-~:：](\d+)", part)
             if match:
-                start = int(match.group(1))
-                end = int(match.group(2))
+                try:
+                    start, end = map(int, match.groups())
+                except ValueError:
+                    continue
                 step = 1 if end >= start else -1
                 if total is not None:
                     if step > 0:
@@ -514,8 +517,11 @@ class TagCacheManager:
                         if len(positions) >= max_selection:
                             break
                 continue
-            if part.isdigit():
-                position = int(part)
+            if part.isdecimal():
+                try:
+                    position = int(part)
+                except ValueError:
+                    continue
                 if position > 0 and (total is None or position <= total) and position not in seen:
                     seen.add(position)
                     positions.append(position)
@@ -561,11 +567,18 @@ class TagCacheManager:
         return "tags:"
 
     def _can_enrich_duplicate(self, existing, incoming):
+        existing_prompt = existing["tags_prompt"]
+        incoming_prompt = incoming["tags_prompt"]
         return bool(
-            str(incoming.get("natural_prompt") or "").strip()
-            and not str(existing["natural_prompt"] or "").strip()
-            and self._canonical_tag_key(existing["tags_prompt"])
-            == self._canonical_tag_key(incoming.get("tags_prompt") or "")
+            incoming["natural_prompt"]
+            and incoming["natural_source_hash"] == self._natural_source_hash(incoming_prompt)
+            and incoming["natural_converter_version"] == self.NATURAL_CONVERTER_VERSION
+            and not (
+                str(existing["natural_prompt"] or "").strip()
+                and existing["natural_source_hash"] == self._natural_source_hash(existing_prompt)
+                and existing["natural_converter_version"] == self.NATURAL_CONVERTER_VERSION
+            )
+            and self._canonical_tag_key(existing_prompt) == self._canonical_tag_key(incoming_prompt)
         )
 
     @staticmethod
@@ -995,7 +1008,8 @@ class TagCacheManager:
                 stats["skipped_score"] += 1
                 continue
             existing = conn.execute(
-                "SELECT id, tags_prompt, natural_prompt FROM tags WHERE duplicate_key = ? LIMIT 1",
+                "SELECT id, tags_prompt, natural_prompt, natural_source_hash, natural_converter_version "
+                "FROM tags WHERE duplicate_key = ? ORDER BY id LIMIT 1",
                 (record["duplicate_key"],),
             ).fetchone() if dedupe else None
             if existing:
@@ -1009,7 +1023,7 @@ class TagCacheManager:
                         """,
                         (
                             record["natural_prompt"], record["natural_preset"], record["natural_model"],
-                            record["natural_updated_at"], record["natural_source_hash"],
+                            record["natural_updated_at"], self._natural_source_hash(existing["tags_prompt"]),
                             record["natural_converter_version"], record["search_query"], existing["id"],
                         ),
                     )
@@ -2453,8 +2467,8 @@ class TagCacheManager:
             existing_records = {
                 row["duplicate_key"]: row
                 for row in conn.execute(
-                    "SELECT duplicate_key, tags_prompt, natural_prompt FROM tags "
-                    "WHERE duplicate_key IS NOT NULL AND duplicate_key != ''"
+                    "SELECT duplicate_key, tags_prompt, natural_prompt, natural_source_hash, natural_converter_version "
+                    "FROM tags WHERE duplicate_key IS NOT NULL AND duplicate_key != '' ORDER BY id DESC"
                 ).fetchall()
             } if append else {}
         finally:
@@ -2507,6 +2521,13 @@ class TagCacheManager:
             else self.save_records(loaded["records"], dedupe=dedupe, backup_reason="import_overwrite")
         )
         return {"ok": True, **stats}
+
+    @_serialized_destructive_operation
+    def delete_by_position_spec(self, position_spec):
+        """Delete by 1-based visible positions and return (deleted, requested)."""
+        positions = self.parse_positions(position_spec, self.get_active_total())
+        pairs = self._active_position_id_pairs(positions)
+        return self.delete_by_ids(tag_id for _, tag_id in pairs), len(positions)
 
     @_serialized_destructive_operation
     def delete_by_ids(self, tag_ids):

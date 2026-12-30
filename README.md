@@ -1,174 +1,191 @@
 # Ranbooru Forge Neo
 
-面向 Stable Diffusion WebUI Forge / Forge Neo 的 Booru Prompt 与本地 Tag 缓存扩展。它可以在线获取 Booru 标签、清理并写入 txt2img / img2img，也可以建立 SQLite 缓存、顺序取词和批量管理，并将筛选后的 Tag Prompt 交给 LLM Prompt Studio 处理。
+Ranbooru 是面向 Stable Diffusion WebUI Forge / Forge Neo 的 Booru 标签与提示词扩展。它可以从多个 Booru 站点获取帖子标签，清理并写入 txt2img / img2img，也可以把结果保存到本地 SQLite 缓存，用于连续生成、筛选、维护、自然语言转换和批量交接。
 
 ![Ranbooru](pics/logo.png)
 
 ![Ranbooru 面板](pics/ranbooru.png)
 
-## 核心功能
-
-- 支持 Safebooru、Danbooru、AIBooru、Gelbooru、Rule34、e621、XBooru、Konachan 和 yande.re。
-- 支持按 Tag、Post ID、评分、分级、标签分类和排序方式获取内容。
-- 支持清理坏 Tag、自定义排除、下划线转空格、乱序、Tag 数量限制、背景和颜色处理。
-- 支持追加到后面、追加到前面、替换或只输出四种 Prompt 写入方式。
-- 使用 SQLite 保存本地 Tag 缓存，支持顺序读取、循环读取、搜索、删除、去重、备份、撤销和导入导出。
-- 可在缓存工作区将 Tag 转换为自然语言 Prompt；原始 Tag 始终保留。
-- 自然语言转换提供 `Krea 2｜紧凑自然语言（推荐）` 和 `Anima 标签` 两种模型预设；Anima 预设保持 Danbooru 标签顺序并区分 Base/Turbo 与 Aesthetic 的质量词规则。
-- 可将筛选后的 Tag Prompt 发送到 LLM Prompt Studio；格式转换、扩写和润色由 LLM Studio 的对应模型模板负责，原始 Tag 不会被覆盖。
-- Ranbooru → LLM Prompt Studio 使用 `prompt_batch.v1` 交换逐条 Prompt；PNG Prompt Collector 走独立的 PNG → LLM 链路。
-- 保留 Img2Img、ControlNet、DeepBooru、LoRAnado、Chaos 和文件驱动 Tag 池。
-
-## 推荐工作流
-
-1. 在“搜索 Tag”输入区填写标签，在“Ranbooru”中选择站点，点击“生成提示词”。
-2. 需要重复使用时，在“本地缓存工作区 → 缓存采集”采集缓存，并在下方设置生成使用方式。
-3. 需要模型化转换、润色或扩写时，在 LLM Prompt Studio 的 Ranbooru 联动区点击“载入到 LLM 批处理”，即可按筛选结果批量处理，原始 Tag 始终保留。
-4. 通过 `prompt_batch.v1` 将 Ranbooru 的筛选结果传递到 LLM Studio。
-
-页面状态会显示来源、缓存数量和最近一次操作。目标扩展未加载时，原始取词和缓存仍可独立使用，刷新 Forge 后可再次交接。
-
 ## 安装
 
-在 Forge Neo 的 `extensions` 目录执行：
+本分支面向使用 **Gradio 6.34.0** 的 Forge Neo。在 Forge Neo 根目录执行：
 
 ```powershell
-git clone -b kemomimi --single-branch https://github.com/Rivulet138/sd-webui-ranbooru-Forge-neo.git sd-webui-ranbooru-reforge
+git -C extensions clone -b gradio-6.34 --single-branch https://github.com/Rivulet138/sd-webui-ranbooru-Forge-neo.git sd-webui-ranbooru-reforge
 ```
 
-重新启动 Forge Neo，然后在浏览器执行一次 `Ctrl + F5`。
+重启 Forge Neo，然后在浏览器执行一次 `Ctrl + F5`。
 
-更新现有安装：
+更新已在 `gradio-6.34` 分支上的安装（在 Forge Neo 根目录执行）：
 
 ```powershell
-cd E:\sd-webui-forge-neo\extensions\sd-webui-ranbooru-reforge
-git pull --ff-only origin kemomimi
+git -C extensions/sd-webui-ranbooru-reforge pull --ff-only
 ```
 
-扩展只安装自身声明的 `requests-cache>=1.2,<2`。Gradio、Pillow、NumPy 等包由 Forge 主程序管理。
+扩展只声明并安装自身需要的依赖：
+
+```text
+requests-cache>=1.2,<2
+```
+
+Gradio、Pillow、NumPy 等由 Forge 主程序提供，不由本扩展重复安装。
+
+## 快速开始
+
+1. 打开 Forge Neo 的 txt2img 或 img2img 页面。
+2. 在输入区填写“搜索 Tag”，展开 `Ranbooru`。
+3. 勾选 `Enabled`，选择 `Booru`，按需填写标签、分级、过滤和排序选项。
+4. 点击“生成提示词”。生成结果会写入当前页面的 Prompt 输入框，不会自动开始生图。
+5. 需要重复使用时，在同一个 `Ranbooru` 面板的“缓存采集”页建立本地缓存，并在该页勾选“生成时使用缓存”。
+
+Ranbooru 在 txt2img 与 img2img 中使用独立的组件 ID；txt2img 的历史 ID 仍保持兼容。
+
+## 功能概览
+
+- 支持 Safebooru、Danbooru、AIBooru、Gelbooru、Rule34、e621、XBooru、Konachan 和 yande.re。
+- 支持按搜索 Tag、Post ID、分级、标签分类和排序方式获取帖子。
+- 支持清理坏 Tag、自定义排除、通配符排除、下划线转空格、乱序、Tag 数量限制、背景和颜色调整。
+- 支持追加到后面、追加到前面、替换和只输出四种 Prompt 写入方式。
+- 支持在线请求缓存、批次复用同一 Prompt、批次复用同一种子，以及多个提示词混合。
+- 支持把 Booru 图片送入 img2img 或 ControlNet，并调用 DeepBooru 追加或替换标签。
+- 支持从 `user/search` 和 `user/remove` 文件夹读取搜索 Tag 与排除 Tag。
+- 支持 LoRAnado：从指定 LoRA 子目录随机选择 LoRA，设置数量、权重范围、自定义权重，并锁定上一轮组合。
+- 支持 SQLite 本地缓存：采集、顺序读取、循环读取、搜索、删除、去重、整理、恢复、备份、导入和导出。
+- 支持将缓存 Tag 转换为自然语言 Prompt；转换失败或没有转换结果时，仍可使用原始 Tag。
+- 可选接入 LLM Prompt Studio：通过“导入导出”页交换 `prompt_batch.v1` 文件，不改变原始 Tag。
 
 ## 面板说明
 
-Ranbooru 同时嵌入 txt2img 和 img2img。顶部的 `Tag Prompt` 是当前写入内容，`生成提示词` 用于只更新 Prompt，不开始生图。
-
-### 推荐工作流
-
-1. 在对应生成页面填写搜索标签，点击“生成提示词”。
-2. 需要批量复用时打开“本地缓存工作区”，先采集，再勾选“生成时使用缓存”。
-3. 可将当前批次通过 `prompt_batch.v1` 发送到 LLM Prompt Studio；转换结果会回写到输出框，原始 Tag 保留。
-
-两个生图页使用独立的 DOM ID（`ranbooru_*` 与 `ranbooru_*_img2img`），避免 Gradio 重复 ID 导致脚本和浏览器自动化失效；旧 txt2img ID 保持兼容。
-
-### Ranbooru
-
-在线抓取和即时生图区域。
+Ranbooru 会嵌入 txt2img 和 img2img 的 Prompt 输入区域。顶部常用控件包括：
 
 | 控件 | 作用 |
 | --- | --- |
+| `搜索 Tag` | 输入 Booru 搜索条件，多个 Tag 用逗号分隔 |
+| `Prompt` | 当前将写入 Forge 的提示词 |
+| `生成提示词` | 获取、清理并写入提示词，不直接开始生图 |
 | `Enabled` | 启用在线 Booru 取词链路 |
-| `Tags to Search (Pre)` | 输入搜索 Tag，例如 `1girl,solo` |
 | `Booru` | 选择来源站点 |
-| `Tag Categories` | 在支持的站点选择 general、character、artist 等分类 |
-| `Post ID` | 直接读取指定帖子 |
-| `Remove bad tags` | 移除水印、文字、元数据等内置坏 Tag |
-| `Tags to Remove (Post)` | 移除自定义 Tag，支持 `*` 通配 |
-| `Shuffle / Limit / Max tags` | 调整 Tag 顺序和数量 |
-| `Write mode` | 追加、前置、替换或只输出 |
-| `Use same prompt` | 当前 Forge 批次中的所有图片复用同一条结果 |
-| `Use same seed` | 当前 Forge 批次中的所有图片复用同一种子 |
 
-Gelbooru 和 Rule34 可填写 API Key / User ID。凭据保存在服务器端，重新打开页面时不会把明文回填到浏览器。
+### 在线取词
 
-### Tag 缓存管理
+在线取词控件位于 `Ranbooru` 折叠面板内：
 
-这是本地缓存的主工作区，分为四个标签页。
+- `Tag 分类`：在支持的站点选择 `general`、`character`、`copyright`、`artist`、`meta` 等分类。
+- `页数`：在线取词使用的最大页数；缓存采集页数在“缓存采集”页单独设置。
+- `Post ID`：填写后直接读取指定帖子；留空时按搜索条件获取帖子。
+- `分级`：按照站点支持的分级筛选。
+- `清理坏 Tag`：移除水印、文字、签名、打码等默认排除标签。
+- `排除 Tag`：填写自定义排除标签，支持以 `*` 结尾的前缀匹配。
+- `打乱 Tag`：随机调整标签顺序。
+- `下划线转空格`：将标签中的 `_` 替换为空格。
+- `批次同 Prompt`：同一个 Forge 批次复用同一条 Prompt。
+- `Limit tags` / `Max tags`：按比例或最大数量限制标签。
+- `Change Background` / `Change Color`：添加、移除或调整背景和颜色相关标签。
+- `Sorting Order`：按随机、高分或低分选择帖子。
+- `Write mode`：选择追加到后面、追加到前面、替换或只输出。
 
-#### 缓存采集
-
-使用上方搜索 Tag 和 Ranbooru 站点设置，批量采集指定页数到 SQLite。可设置起始页和追加/覆盖；完全相同 Tag 自动去重。覆盖只在抓取完整成功后替换旧缓存。
-
-采集筛选支持最低 Score、必须全部包含、必须任意包含、排除任意 Tag；这些条件过滤返回的帖子，不改变上方的远端搜索 Tag。
-
-生成使用方式直接放在采集下方：
-
-- **生成时使用缓存**：每次生成按顺序取词。
-- **读到末尾后循环**：末尾自动回到第一条。
-- **优先使用转换后的 Prompt**：有有效转换结果时使用它，否则回退到原始 Tag。
-- **提示词写入方式**：追加、前置、替换或只输出。
-
-缓存状态每 3 秒自动检测变化，包括生成推进的读取位置、采集、导入、删除及其他页面的数据库写入。未变化时不重复扫描缓存。
-
-#### 自然语言转换
-
-填写 OpenAI 兼容服务地址和 API Key，选择连接方式，然后点击“检测可用模型”。下拉框支持选择检测结果，也允许手动输入模型 ID；检测失败不会清空当前模型。
-
-“保存连接与模型”会保存服务地址、模型名称、API Key、超时、预设和代理配置；转换开始时也会保存。已保存的 API Key 不回填到浏览器，地址不变时留空沿用。
-
-- **系统代理**：遵循系统/环境代理及 NO_PROXY，本地服务默认直连。
-- **直连**：忽略代理配置。
-- **自定义代理**：填写 HTTP、HTTPS 或 SOCKS 代理地址。SOCKS 需要宿主环境已有 SOCKS 支持。
-
-模型检测与转换使用同一连接方式。模型名称与转换结果一起保存，原始 Tag 保留。填写缓存序号范围（如 `1-100,205`），预览后转换；可只转换缺失项，也可停止当前批次。
-
-#### 缓存管理
-
-搜索结果可点击选中，直接查看原始或转换后的 Prompt。批量删除、整理与恢复、清空缓存分别折叠，避免与日常搜索混排。支持按 Tag/序号删除、去重和撤销上次删除。
-
-可见序号为 `1..总数`，选中记录使用稳定的数据库 ID。删除、覆盖和整理按原有事务与备份机制执行。
-
-#### 导入导出
-
-导入与导出分列显示。上传 JSON/CSV 后可先检查文件，再追加或覆盖导入。导出后显示可下载文件；数据库备份单独保存到服务器。
-
-#### LLM Prompt Studio
-
-在 LLM Prompt Studio 自己的“缓存 → Ranbooru 缓存联动”区域自动检测数据库路径，预览、同步或载入 LLM 批处理，不需要 Ranbooru 额外交接面板。
+Gelbooru 和 Rule34 可能需要 `API Key` 与 `User ID`。凭据只在服务器端保存，不会以明文重新回填到浏览器。
 
 ### Img2Img
 
-可把在线 Booru 图片送入 img2img 或 ControlNet，也可调用 DeepBooru 分析图片。仅使用本地 Tag 缓存时没有可靠的源图片，因此图片注入链路会跳过。
+`Img2Img` 区域提供以下选项：
+
+- `Use img2img`：将在线获取的图片作为 img2img 输入。
+- `Send to Controlnet`：将图片发送到 ControlNet（需要已加载并可用的 ControlNet）。
+- `Denoising`：设置 img2img 去噪强度。
+- `Use last image as img2img`：使用上一张生成图片。
+- `Crop Center`：裁剪输入图像中心区域。
+- `Use Deepbooru`：调用 Forge 的 DeepBooru 模型分析图片。
+- `Deepbooru Tags Position`：把 DeepBooru 标签添加到前面、后面，或替换现有标签。
+
+本地缓存只保存 Prompt 和帖子元数据，不保证源图片仍然可以访问；没有可用源图片时，图片注入链路会跳过。
 
 ### File
 
-从以下文件读取搜索或排除 Tag 组：
+可以从扩展用户目录读取文件驱动的搜索和排除标签：
 
 ```text
 user/search/tags_search.txt
 user/remove/tags_remove.txt
 ```
 
-每行是一组逗号分隔的 Tag。
+每行可写一组逗号分隔的 Tag。勾选对应的 `Use tags_search.txt` 或 `Use tags_remove.txt`，选择文件后点击 `Refresh` 刷新文件列表。
 
 ### Extra
 
-提供 Prompt 混合、Chaos / Negative 分流、同种子和在线请求缓存等原有高级选项。
+- `Mix prompts`：从多个帖子混合标签。
+- `Chaos Mode` / `Chaos Amount %`：调整提示词的随机混合程度。
+- `Negative Mode`：将对应结果作为负面提示词处理。
+- `Use same seed for all pictures`：批次内复用同一种子。
+- `Use cache`：启用当前缓存工作区的连续取词。
 
 ### LoRAnado
 
-从指定 LoRA 子目录随机选择 LoRA，可设置数量、权重范围、自定义权重，并锁定上一次组合。
+LoRAnado 是 Ranbooru 外部的独立折叠面板。可以设置：
 
-## 常用流程
+- LoRA 子目录。
+- 每次使用的 LoRA 数量。
+- 最小和最大权重。
+- 自定义权重列表。
+- 是否锁定上一轮 LoRA 组合。
 
-### 在线生成
+## 本地缓存
 
-1. 打开 txt2img 或 img2img 底部的 `Ranbooru`。
-2. 勾选 `Enabled`，选择站点并输入搜索 Tag。
-3. 设置清理和写入方式。
-4. 点击 `生成提示词` 预览，或直接开始 Forge 生图。
+缓存功能已嵌入 `Ranbooru` 面板，不再单独显示“本地缓存工作区”面板。缓存状态会显示当前记录数和读取位置，并定期检查其他页面或操作产生的数据库变化。
 
-### 缓存连续生成
+### 缓存采集
 
-1. 在 `缓存采集` 建立或追加缓存。
-2. 在 `缓存采集` 下方勾选 `生成时使用缓存`。
-3. 根据需要启用循环读取。
-4. 开始 Forge 批次或连续生成；每张图按顺序取得一条记录。
+“缓存采集”使用当前 Booru、搜索 Tag、分级和过滤设置，按页抓取帖子并写入 SQLite：
 
-### 送入 LLM 批处理
+- 设置 `采集页数`、`起始页` 和是否 `追加到现有缓存`。
+- 完全相同的 Tag 自动去重。
+- 可启用最低 Score 过滤。
+- 可填写“必须全部包含”“必须任意包含”和“排除任意 Tag”。
+- 点击“开始采集”执行抓取。
+- 在采集设置下方选择是否 `生成时使用缓存`、是否 `读到末尾后循环`、是否优先使用转换后的 Prompt，以及 Prompt 写入方式。
 
-1. 在 LLM Prompt Studio 的 Ranbooru 联动区填写 `tag_cache.db` 路径。
-2. 预览并按来源、分级、评分和数量筛选缓存。
-3. 点击“载入到 LLM 批处理”，选择格式转换、扩写或润色。
-4. 在 LLM Studio 中写入 txt2img/img2img 或导出结果。
+“生成时使用缓存”打开后，Forge 每次生成按当前读取位置取一条记录；打开循环读取后，到达末尾会回到第一条。
+
+### 自然语言转换
+
+“自然语言转换”需要一个 OpenAI 兼容的 HTTP 服务：
+
+- 填写服务地址、API Key、模型和请求超时。
+- 选择系统代理、直连或自定义代理。
+- 点击“检测可用模型”检查服务并选择模型，也可以手动填写模型 ID。
+- 支持 `Krea 2｜紧凑自然语言（推荐）` 和 `Anima 标签` 预设。
+- 填写缓存序号范围，例如 `1-100,205`。
+- 可只转换尚未转换的记录。
+- 使用“预览所选缓存”“转换并保存”“停止转换”和“清除所选转换结果”管理转换任务。
+
+自然语言结果保存在缓存记录中，原始 `tags_prompt` 不会被覆盖。启用“优先使用转换后的 Prompt”时，仅对已有有效转换结果的记录使用转换文本；未转换记录仍使用原始 Tag。
+
+### 缓存管理
+
+“缓存管理”支持：
+
+- 按关键字搜索缓存。
+- 查看并选择记录的稳定 ID 和 Prompt。
+- 按 Tag 删除匹配记录。
+- 按序号或范围删除记录。
+- 从第一条重新读取。
+- 撤销上次删除。
+- 清理完全重复 Tag。
+- 按相似度整理 Tag，并设置每组保留条数。
+- 清空全部缓存。
+
+删除、覆盖和整理操作会使用数据库事务与备份机制；涉及破坏性操作时，结果区域会显示操作结果和备份信息。
+
+### 导入导出
+
+“导入导出”支持：
+
+- 导入 JSON 或 CSV。
+- 导入前检查文件，查看预计写入、重复和空记录数量。
+- 追加导入或覆盖导入。
+- 按来源去重。
+- 导出 JSON 或 CSV。
+- 手动备份 SQLite 数据库。
 
 ## 支持站点
 
@@ -177,72 +194,71 @@ user/remove/tags_remove.txt
 | Safebooru | 支持 | 支持 | 支持 | 不需要 |
 | Danbooru | 支持 | 支持 | 支持 | 不需要 |
 | AIBooru | 支持 | 不支持 | 支持 | 不需要 |
-| Gelbooru | 支持 | 支持 | - | 可选 API Key / User ID |
-| Rule34 | 支持 | 支持 | - | 可选 API Key / User ID |
+| Gelbooru | 支持 | 支持 | 不适用 | 可选 API Key / User ID |
+| Rule34 | 支持 | 支持 | 不适用 | 可选 API Key / User ID |
 | e621 | 支持 | 支持 | 支持 | 不需要 |
-| XBooru | 支持 | 支持 | - | 不需要 |
-| Konachan | 支持 | 不支持 | - | 不需要 |
-| yande.re | 支持 | 不支持 | - | 不需要 |
+| XBooru | 支持 | 支持 | 不适用 | 不需要 |
+| Konachan | 支持 | 不支持 | 不适用 | 不需要 |
+| yande.re | 支持 | 不支持 | 不适用 | 不需要 |
 
-在线接口可能限流。超时、连接错误或 HTTP 429 会按站点请求逻辑执行有限重试。
+站点接口可能限流。网络超时、连接错误或 HTTP 429 会按站点客户端执行有限重试。
 
-Safebooru 当前 API 的帖子查询最多接受 2 个搜索 Tag。Ranbooru 不会再为 Safebooru 自动追加 `-animated`；输入超过 2 个 Tag 时会在请求前提示减少查询条件，批量需求请使用 Tag 缓存分批抓取。
+Safebooru 的帖子查询最多接受 2 个搜索 Tag。超过限制时，Ranbooru 会在请求前提示减少条件；批量需求可以改用“缓存采集”分批抓取。
 
-在线生成模式会从 Safebooru 第 1 页读取结果，再从返回的帖子中随机选择；`Max Pages` 仍用于 Tag 缓存的逐页抓取。这样单个稀有 Tag 不会因为随机命中空页而被误判为无结果。
+## 跨插件联动
 
-## 跨插件链路
-
-Ranbooru 与 LLM Prompt Studio 使用 `prompt_batch.v1` 交换逐条 Tag Prompt。PNG Prompt Collector 是独立的 PNG → LLM 链路：
+Ranbooru 与 LLM Prompt Studio 使用 `prompt_batch.v1` 交换逐条缓存 Prompt：
 
 ```text
 Ranbooru 缓存
-  -> 一条 Tag Prompt
-  -> LLM Prompt Studio 格式转换 / 扩写 / 润色
+  -> 导出 JSON（保留 prompt.positive 原始 Tag）
+  -> 兼容工具转换、扩写或润色
+  -> 导入 JSON（结果写入 prompt.processed）
   -> Forge txt2img / img2img
-
-PNG Prompt Collector
-  -> 一图一条 positive Prompt
-  -> LLM Prompt Studio 格式转换 / 扩写 / 润色
-  -> Forge txt2img 正面 Prompt
 ```
 
-LLM 处理结果保存在批次记录的 `prompt.processed`，不会覆盖 Ranbooru 的原始 Tag 缓存。
+当前 Ranbooru 没有直接把当前筛选结果发送到 LLM 的独立批量按钮；需要先导出 JSON，再由兼容工具处理后导入。LLM 处理结果写入 `prompt.processed`，导入缓存后保存为独立的自然语言字段，不覆盖 `prompt.positive` 或原始 Tag。未安装 LLM Prompt Studio 时，在线取词、缓存和 Forge 写入仍可独立使用。
 
-未安装其他插件时，Ranbooru 的在线抓取、本地缓存、LLM 联动和生图链路仍可独立使用。
+PNG Prompt Collector 使用独立的 PNG -> LLM 链路，不属于 Ranbooru 的缓存导入入口。
 
-## 数据目录
+## 凭据与数据目录
+
+扩展数据保存在自身的 `user` 目录：
 
 ```text
 user/
 |-- cache/tag_cache.db
+|-- cache/ranbooru_http_cache.sqlite
 |-- credentials/credentials.json
 |-- search/tags_search.txt
 `-- remove/tags_remove.txt
 ```
 
-- `tag_cache.db` 保存原始 Tag、清理结果、来源、Post ID 和 Score。
-- `credentials.json` 保存 Booru 与 LLM 凭据，不应提交或分享。
-- 数据库操作使用事务；删除、覆盖和整理操作支持备份与撤销。
+- `tag_cache.db` 保存原始 Tag、清理后的 Prompt、来源、Post ID、评分、分级和源地址等信息。
+- `credentials.json` 可能保存 Booru 凭据和自然语言服务设置，不应提交到 Git 或分享给他人。
+- 勾选在线请求缓存后，`requests-cache` 会在 `user/cache/ranbooru_http_cache.sqlite` 保存约 1 小时的 HTTP 缓存；未启用时不会使用该缓存。
 
 ## 开发与验证
 
 ```powershell
-cd E:\sd-webui-forge-neo\extensions\sd-webui-ranbooru-reforge
-E:\sd-webui-forge-neo\venv\Scripts\python.exe -m unittest discover -s tests -v
-E:\sd-webui-forge-neo\venv\Scripts\python.exe -m ruff check scripts tests
-E:\sd-webui-forge-neo\venv\Scripts\python.exe -m compileall -q scripts tests
+cd extensions/sd-webui-ranbooru-reforge
+$env:PYTHONPATH='.'
+python -m unittest discover -s tests -v
+python -m compileall -q scripts tests
 ```
 
-当前版本：`1.1.0`，支持 Python `>=3.10,<3.14`。
+项目要求 Python `>=3.10,<3.14`，当前扩展版本为 `1.1.0`。
 
 ## 已知边界
 
 - 同步 HTTP 请求开始后不能被强制中断；取消会在当前请求返回或超时后生效。
-- 本地缓存只保证 Prompt 数据，不保证源图片仍可访问。
+- 本地缓存保存的是 Prompt 和元数据，不保证远端图片长期可访问。
 - 不建议多个独立 Forge 进程同时写入同一个缓存目录。
-- 修改 Python 后需要重启 Forge，并执行 `Ctrl + F5`。
+- 修改 Python 或样式后需要重启 Forge，并执行 `Ctrl + F5`。
+- ControlNet、DeepBooru、LLM Prompt Studio 等联动依赖宿主 Forge 或对应扩展已安装并正常工作。
 
-## 致谢
+## 反馈与致谢
 
-本项目基于 [liming123332/sd-webui-ranbooru-reforge](https://github.com/liming123332/sd-webui-ranbooru-reforge) 继续维护和增强。请遵守各 Booru 站点的服务条款、内容规则和 API 频率限制。
+问题和建议请提交到本仓库的 Issues。项目基于 [liming123332/sd-webui-ranbooru-reforge](https://github.com/liming123332/sd-webui-ranbooru-reforge) 继续维护和增强，感谢原作者及贡献者。
 
+请遵守各 Booru 站点的服务条款、内容规则和 API 频率限制。

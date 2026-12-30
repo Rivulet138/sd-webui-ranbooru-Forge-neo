@@ -110,6 +110,29 @@ class PromptBatchFormatTests(unittest.TestCase):
             self.assertEqual(record["source_identity"], "image:collector:one")
             self.assertEqual(record["prompt"]["processed"], "A polished sentence.")
 
+    def test_reordered_duplicate_enrichment_survives_readback_and_skips_stale_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = TagCacheManager(directory)
+            manager.append_records([{
+                "tags_prompt": "one,two",
+                "natural_prompt": "Outdated sentence.",
+                "natural_converter_version": "legacy",
+            }])
+            source = Path(directory) / "batch.json"
+            records = [
+                {"prompt": {"positive": "two, one", "processed": "Stale sentence."}, "natural_source_hash": "stale"},
+                {"prompt": {"positive": "two, one", "processed": "Current sentence."}},
+            ]
+            source.write_text(json.dumps(records), encoding="utf-8")
+
+            preview = manager.preview_import_records(source)
+            imported = manager.import_records(source)
+
+            self.assertEqual((preview["enriched"], preview["skipped_duplicate"]), (1, 1))
+            self.assertEqual((imported["enriched"], imported["skipped_duplicate"]), (1, 1))
+            self.assertEqual(manager.get_by_id(1), "one,two")
+            self.assertEqual(manager.get_by_id(1, prefer_natural=True), "Current sentence.")
+
     def test_enrichment_preview_matches_import_for_repeated_candidates(self):
         with tempfile.TemporaryDirectory() as directory:
             manager = TagCacheManager(directory)

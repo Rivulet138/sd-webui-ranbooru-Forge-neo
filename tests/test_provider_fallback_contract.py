@@ -41,6 +41,35 @@ class _Response:
 
 
 class ProviderFallbackContractTests(unittest.TestCase):
+    def test_collection_trusts_provider_query_operators_and_applies_local_filters(self):
+        namespace = _load_functions(
+            "batch_fetch_tags", "_normalize_max_pages", "_split_query_tags", "_positive_search_tags",
+            "_tag_value_to_text", "_normalize_tag_token", "_split_tag_tokens", "_split_tag_filter",
+            "_join_tag_filters", "_post_has_required_tags", "_post_has_excluded_tags", "_normalize_posts",
+            "_get_post_tags", "_get_post_file_url", "limit_prompt_tags",
+        )
+        client = mock.Mock()
+        client.get_data_page.return_value = {"post": [
+            {"id": 1, "tags": "solo blue_eyes outdoors"},
+            {"id": 2, "tags": "solo blue_eyes indoors"},
+            {"id": 3, "tags": "blue_eyes outdoors"},
+        ]}
+        query = "solo order:score blue_* ~outdoors ~indoors -animated"
+        build_suffix = mock.Mock(return_value="&tags=encoded")
+        namespace.update(re=re, logger=mock.Mock(), _create_booru_api=lambda *_: client,
+                         _build_booru_search_suffix=build_suffix)
+
+        records, stats = namespace["batch_fetch_tags"](
+            "danbooru", query, 1, False, False, "", False, False, 1.0, 0, "All",
+            cache_keep_all_tags="outdoors",
+        )
+
+        build_suffix.assert_called_once_with("danbooru", query, "All")
+        client.get_data_page.assert_called_once_with("&tags=encoded", 0)
+        client.close.assert_called_once()
+        self.assertEqual([record["post_id"] for record in records], [1])
+        self.assertEqual(stats["skipped_filter"], 2)
+
     def test_safebooru_query_does_not_consume_a_search_tag_for_animated_filter(self):
         namespace = _load_functions(
             "_build_booru_search_suffix",

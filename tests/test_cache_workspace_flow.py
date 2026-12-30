@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -36,7 +37,7 @@ def load_workspace(directory, gr=None):
             return f"test_{id(self)}_{name}"
 
     namespace = dict(
-        os=os, json=json, threading=threading, re=re, gr=gr, uuid=uuid,
+        os=os, json=json, threading=threading, re=re, gr=gr, uuid=uuid, sqlite3=sqlite3,
         scripts=SimpleNamespace(Script=ForgeScript), __version__="test",
         NATURAL_LANGUAGE_OPENAI=nl.BACKEND_OPENAI, NATURAL_LANGUAGE_OFF=nl.BACKEND_OFF,
         NATURAL_LANGUAGE_ENDPOINT_UNRESTRICTED=nl.ENDPOINT_POLICY_UNRESTRICTED,
@@ -77,6 +78,21 @@ class CacheWorkspaceFlowTests(unittest.TestCase):
         self.ns = load_workspace(self.directory.name)
         self.script = self.ns["Script"]
         self.manager = self.ns["tag_cache_manager"]
+
+    def test_unreadable_llm_settings_report_failure_and_keep_file(self):
+        path = Path(self.ns["credentials_manager"].credentials_file)
+        for corrupt in (b"{", b"\xff"):
+            with self.subTest(corrupt=corrupt):
+                path.write_bytes(corrupt)
+                self.assertEqual(self.ns["credentials_manager"].get_natural_language_settings(), {})
+                args = (nl.PRESET_KREA2, "https://example.test/v1", "model", "", 80)
+                self.assertIn("保存失败", self.script._save_natural_language_settings(*args))
+                cleared = self.script._clear_natural_language_settings()
+                self.assertEqual(cleared[:-1], ({"__type__": "update"},) * 7)
+                self.assertIn("清除失败", cleared[-1])
+                result = list(self.script._cache_batch_convert_natural_unlocked("1", True, *args, threading.Event()))
+                self.assertIn("批量转换未开始", result[0][0])
+                self.assertEqual(path.read_bytes(), corrupt)
 
     def test_save_reopen_model_and_proxy_preserves_key_for_same_service(self):
         save = self.script._save_natural_language_settings
@@ -136,6 +152,42 @@ class CacheWorkspaceFlowTests(unittest.TestCase):
         self.assertEqual(selected, record_id)
         self.assertEqual(prompt, "Converted scene.")
 
+    def test_range_delete_uses_visible_positions_and_preserves_cursor_and_undo(self):
+        self.manager.append_records({"tags_prompt": tag} for tag in ("one", "two", "three", "four", "five"))
+        self.assertIn("已删除内部 ID 2", self.script._cache_delete_by_id(2)[0])
+        self.manager.jump_to_position(4)
+
+        message, status = self.script._cache_delete_by_position_range("3-2, 2, 99")
+
+        self.assertEqual(message, "已请求 2 个序号，删除 2 条缓存")
+        self.assertEqual(status, self.manager.get_status())
+        self.assertEqual(self.manager.get_next_preview()["tags_prompt"], "five")
+        self.assertEqual([row[-1] for row in self.manager.search_cache()], [1, 5])
+        self.assertEqual(len(list(Path(self.directory.name, "backups").glob("*_delete_ids.db"))), 2)
+        message, _ = self.script._cache_restore_last_deleted()
+        self.assertIn("恢复写入 2 条", message)
+        self.assertCountEqual((row[5] for row in self.manager.search_cache()), ["one", "three", "four", "five"])
+
+    def test_range_delete_without_matching_positions_leaves_cache_untouched(self):
+        self.manager.append_records([{"tags_prompt": "one"}])
+        self.assertIn("请输入", self.script._cache_delete_by_position_range(" ")[0])
+        self.assertEqual(self.script._cache_delete_by_position_range("invalid, 99")[0], "已请求 0 个序号，删除 0 条缓存")
+        self.assertEqual(self.manager.get_by_position(1), "one")
+        self.assertFalse(Path(self.directory.name, "backups").exists())
+        self.assertFalse(Path(self.directory.name, "last_deleted.json").exists())
+
+    def test_range_delete_reports_backup_failure_without_mutating_cache(self):
+        self.manager.append_records([{"tags_prompt": "one"}])
+        status_before = self.manager.get_status()
+        with mock.patch.object(self.manager, "backup_db", side_effect=OSError("backup unavailable")):
+            message, status = self.script._cache_delete_by_position_range("1")
+
+        self.assertIn("删除失败", message)
+        self.assertIn("backup unavailable", message)
+        self.assertEqual(status, status_before)
+        self.assertEqual(self.manager.get_by_position(1), "one")
+        self.assertFalse(Path(self.directory.name, "last_deleted.json").exists())
+
     def test_collection_forwards_restored_filters_and_start_page(self):
         fetch = mock.Mock(return_value=([], {"complete": True}))
         with mock.patch.dict(self.ns, batch_fetch_tags=fetch):
@@ -190,6 +242,83 @@ class CacheWorkspaceFlowTests(unittest.TestCase):
 
 
 class GradioWorkspaceConstructionTests(unittest.TestCase):
+    def test_range_delete_reaches_the_cache_through_gradio(self):
+        try:
+            import gradio as gr
+        except ImportError:
+            self.skipTest("Run with the Forge Python environment for real Gradio validation")
+        from fastapi.testclient import TestClient
+        from gradio.routes import App
+
+        with tempfile.TemporaryDirectory() as directory:
+            ns = load_workspace(directory, gr)
+            manager = ns["tag_cache_manager"]
+            manager.append_records({"tags_prompt": tag} for tag in ("one", "two", "three", "four"))
+            with gr.Blocks(analytics_enabled=False) as demo:
+                script = ns["Script"]()
+                script.prompt_area[0] = gr.Textbox()
+                script.ui(False)
+            event = next(fn for fn in demo.fns.values() if getattr(fn.fn, "__name__", "") == "_cache_delete_by_position_range")
+            with TestClient(App.create_app(demo)) as client:
+                response = client.post(f"/gradio_api/run/{event.api_name}", json={"data": ["2 - 4"]})
+
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("删除 3 条缓存", response.json()["data"][0])
+            self.assertEqual(manager.get_by_position(1), "one")
+            self.assertEqual(manager.get_active_total(), 1)
+
+    def test_search_resets_selection_and_file_refresh_clears_missing_choices(self):
+        try:
+            import gradio as gr
+        except ImportError:
+            self.skipTest("Run with a compatible Gradio environment")
+        from fastapi.testclient import TestClient
+        from gradio.routes import App
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "selected.txt")
+            path.touch()
+            ns = load_workspace(directory, gr)
+            ns["tag_cache_manager"].append_records(["one", "two"])
+            with gr.Blocks(analytics_enabled=False) as demo:
+                ns["Script"]().ui(False)
+            events = {getattr(fn.fn, "__name__", ""): fn.api_name for fn in demo.fns.values()}
+            table_id = next(block._id for block in demo.blocks.values() if isinstance(block, gr.Dataframe))
+
+            with TestClient(App.create_app(demo)) as client:
+                search_url = f"/gradio_api/run/{events['_cache_search']}"
+                initial = client.post(search_url, json={"data": ["one"]})
+                self.assertEqual(initial.status_code, 200)
+                selection = client.post(
+                    f"/gradio_api/run/{events['_cache_select_result']}",
+                    json={
+                        "data": [initial.json()["data"][0], False],
+                        "event_data": {"index": [0, 5], "value": "one"},
+                        "trigger_id": table_id,
+                    },
+                )
+                self.assertEqual(selection.status_code, 200)
+                self.assertEqual(selection.json()["data"], [1, "one"])
+
+                search = client.post(search_url, json={"data": ["two"]})
+                self.assertEqual(search.status_code, 200)
+                rows, selected, prompt = search.json()["data"]
+                self.assertEqual(rows["data"][0][5], "two")
+                self.assertIsNone(selected)
+                self.assertEqual(prompt, "")
+
+                for callback in ("refresh_ser", "refresh_rem"):
+                    with self.subTest(callback=callback):
+                        path.touch()
+                        url = f"/gradio_api/run/{events[callback]}"
+                        retained = client.post(url, json={"data": [path.name]})
+                        self.assertEqual(retained.status_code, 200)
+                        self.assertEqual(retained.json()["data"][0]["value"], path.name)
+                        path.unlink()
+                        removed = client.post(url, json={"data": [path.name]})
+                        self.assertEqual(removed.status_code, 200)
+                        self.assertIsNone(removed.json()["data"][0]["value"])
+
     def test_both_views_build_with_unique_ids_and_reload_saved_model(self):
         try:
             import gradio as gr

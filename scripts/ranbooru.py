@@ -11,6 +11,7 @@ from PIL import Image
 import numpy as np
 import importlib
 import json
+import sqlite3
 import threading
 import sys
 import uuid
@@ -340,7 +341,7 @@ class CredentialsManager:
                 return payload
             except FileNotFoundError:
                 return {}
-            except (json.JSONDecodeError, OSError, CredentialReadError) as error:
+            except (json.JSONDecodeError, UnicodeError, OSError, CredentialReadError) as error:
                 log_event(
                     logger,
                     "credential_read_failure",
@@ -1369,12 +1370,11 @@ def _split_tag_filter(value):
 
 
 def _positive_search_tags(value):
-    tokens = []
-    for token in _split_tag_tokens(value):
-        if not token or token.startswith('-') or token.startswith('rating:'):
-            continue
-        tokens.append(token)
-    return list(dict.fromkeys(tokens))
+    # The provider evaluates metatags, wildcard patterns, and optional/excluded tags.
+    return _split_tag_tokens([
+        token for token in _split_query_tags(value)
+        if not token.startswith(('-', '~')) and ':' not in token and '*' not in token
+    ])
 
 
 def _join_tag_filters(*values):
@@ -1965,10 +1965,13 @@ class Script(scripts.Script):
             gr.update(visible=False)
         )
 
-    def refresh_ser(self):
-        return gr.update(choices=self.get_files(user_search_dir))
-    def refresh_rem(self):
-        return gr.update(choices=self.get_files(user_remove_dir))
+    def refresh_ser(self, selected=None):
+        choices = self.get_files(user_search_dir)
+        return gr.update(choices=choices, value=selected if selected in choices else None)
+
+    def refresh_rem(self, selected=None):
+        choices = self.get_files(user_remove_dir)
+        return gr.update(choices=choices, value=selected if selected in choices else None)
 
     # ─── Tag Cache 面板回调 ───────────────────────────────────────────────
     @staticmethod
@@ -2110,8 +2113,7 @@ class Script(scripts.Script):
     @staticmethod
     def _cache_search(keyword):
         """搜索缓存"""
-        results = tag_cache_manager.search_cache(keyword)
-        return results if results else []
+        return tag_cache_manager.search_cache(keyword), None, ""
 
     @staticmethod
     def _parse_cache_id(tag_id):
@@ -2459,10 +2461,13 @@ class Script(scripts.Script):
     def _save_natural_language_settings(
         preset, endpoint, model, api_key, timeout, proxy_mode="system", proxy_url="",
     ):
-        settings = credentials_manager.save_natural_language_settings(
-            preset, NATURAL_LANGUAGE_OPENAI, NATURAL_LANGUAGE_ENDPOINT_UNRESTRICTED,
-            endpoint, model, api_key, timeout, proxy_mode=proxy_mode, proxy_url=proxy_url,
-        )
+        try:
+            settings = credentials_manager.save_natural_language_settings(
+                preset, NATURAL_LANGUAGE_OPENAI, NATURAL_LANGUAGE_ENDPOINT_UNRESTRICTED,
+                endpoint, model, api_key, timeout, proxy_mode=proxy_mode, proxy_url=proxy_url,
+            )
+        except (CredentialReadError, OSError) as error:
+            return f"保存失败：{redact_sensitive(error)}"
         key_status = "API Key 已保存" if settings["api_key"] else "未设置 API Key"
         return f"已保存连接与模型：{settings['model'] or '尚未选择模型'}；{key_status}。"
 
@@ -2550,7 +2555,10 @@ class Script(scripts.Script):
 
     @staticmethod
     def _clear_natural_language_settings():
-        credentials_manager.clear_natural_language_settings()
+        try:
+            credentials_manager.clear_natural_language_settings()
+        except (CredentialReadError, OSError) as error:
+            return (*(gr.skip() for _ in range(7)), f"清除失败：{redact_sensitive(error)}")
         return (
             PRESET_KREA2,
             "",
@@ -2644,9 +2652,9 @@ class Script(scripts.Script):
                 proxy_mode=proxy_mode,
                 proxy_url=proxy_url,
             )
-        except OSError as error:
+        except (CredentialReadError, OSError) as error:
             yield (
-                f"批量转换未开始：保存 LLM 设置失败：{error}",
+                f"批量转换未开始：保存 LLM 设置失败：{redact_sensitive(error)}",
                 Script._natural_language_cache_status(),
             )
             return
@@ -2916,7 +2924,10 @@ class Script(scripts.Script):
     def _cache_delete_by_position_range(position_spec):
         if not str(position_spec or "").strip():
             return "请输入要删除的缓存序号或范围，例如 100-140, 150", tag_cache_manager.get_status()
-        deleted, requested = tag_cache_manager.delete_by_position_spec(position_spec)
+        try:
+            deleted, requested = tag_cache_manager.delete_by_position_spec(position_spec)
+        except (RuntimeError, OSError, ValueError, sqlite3.Error) as error:
+            return f"删除失败：{error}", tag_cache_manager.get_status()
         return f"已请求 {requested} 个序号，删除 {deleted} 条缓存", tag_cache_manager.get_status()
 
     @staticmethod
@@ -3085,10 +3096,10 @@ class Script(scripts.Script):
                             type_deepbooru = gr.Radio(["Add Before", "Add After", "Replace"], label="Deepbooru Tags Position", value="Add Before")
                         with gr.Accordion("File", open=False):
                             use_search_txt = gr.Checkbox(label="Use tags_search.txt", value=False)
-                            choose_search_txt = gr.Dropdown(self.get_files(user_search_dir), label="Choose tags_search.txt", value="")
+                            choose_search_txt = gr.Dropdown(self.get_files(user_search_dir), label="Choose tags_search.txt", value=None)
                             search_refresh_btn = gr.Button("Refresh")
                             use_remove_txt = gr.Checkbox(label="Use tags_remove.txt", value=False)
-                            choose_remove_txt = gr.Dropdown(self.get_files(user_remove_dir), label="Choose tags_remove.txt", value="")
+                            choose_remove_txt = gr.Dropdown(self.get_files(user_remove_dir), label="Choose tags_remove.txt", value=None)
                             remove_refresh_btn = gr.Button("Refresh")
                         with gr.Accordion("Extra", open=False):
                             mix_prompt = gr.Checkbox(label="Mix prompts", value=False)
@@ -3275,7 +3286,7 @@ class Script(scripts.Script):
                                         cache_search_results = gr.Dataframe(
                                             headers=["序号", "Booru", "Post ID", "Score", "分级", "Tag", "记录 ID"],
                                             label="搜索结果", interactive=False, wrap=False, type="array",
-                                            column_widths=[72, 120, 112, 80, 72, 560, 96], height=360,
+                                            column_widths=[72, 120, 112, 80, 72, 560, 96], max_height=360,
                                             elem_id=f"ranbooru_cache_results{view_suffix}",
                                             elem_classes=["ranbooru-table"],
                                         )
@@ -3356,13 +3367,13 @@ class Script(scripts.Script):
 
         search_refresh_btn.click(
             fn=self.refresh_ser,
-            inputs=[],
+            inputs=[choose_search_txt],
             outputs=[choose_search_txt]
         )
 
         remove_refresh_btn.click(
             fn=self.refresh_rem,
-            inputs=[],
+            inputs=[choose_remove_txt],
             outputs=[choose_remove_txt]
         )
 
@@ -3567,7 +3578,7 @@ class Script(scripts.Script):
         cache_search_btn.click(
             fn=self._cache_search,
             inputs=[cache_search_keyword],
-            outputs=[cache_search_results]
+            outputs=[cache_search_results, cache_select_id, cache_record_output]
         )
 
         cache_fill_btn.click(

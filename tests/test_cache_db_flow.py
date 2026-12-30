@@ -20,6 +20,13 @@ def _record(post_id, prompt, score=0):
 
 
 class CacheDbFlowTests(unittest.TestCase):
+    def test_position_ranges_accept_spacing_and_skip_invalid_numbers(self):
+        invalid = "9" * 5000
+        self.assertEqual(
+            TagCacheManager.parse_positions(f"2 - 4, 8 ： 6, ², {invalid}, 1", total=8),
+            [2, 3, 4, 8, 7, 6, 1],
+        )
+
     def test_append_dedupe_cursor_delete_restore_and_loop(self):
         with tempfile.TemporaryDirectory() as directory:
             manager = TagCacheManager(directory)

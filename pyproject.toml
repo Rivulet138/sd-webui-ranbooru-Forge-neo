@@ -14,4 +14,4 @@ dependencies = [
 
 [tool.ranbooru]
 # Forge owns these packages. They are compatibility constraints, not extension installs.
-host-owned-dependencies = ["gradio==4.40.0", "Pillow<11", "numpy"]
+host-owned-dependencies = ["gradio==6.34.0", "Pillow", "numpy"]
